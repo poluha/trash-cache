@@ -265,7 +265,7 @@ static bool progress(size_t index) {
     [items removeAllObjects];
     warnings = scan_list(snapshot,aggressive,appendRow);
     explanation.stringValue = aggressive ? @"Могут потребоваться сеть и повторная загрузка пакетов" :
-        @"Скачанные пакеты, образы и релизы сохранятся";
+        @"Скачанные пакеты и образы Docker сохранятся";
     explanation.textColor = aggressive ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
     [self render:YES];
 }
@@ -323,6 +323,15 @@ static bool progress(size_t index) {
         NSCAssert(!self->primary.enabled,@"select none");
         [self toggleAll:nil];
         NSCAssert([self->total.stringValue isEqual:safe],@"select all safe");
+        for (Item *item in self->items) if (item.releaseGroup) {
+            NSCAssert(item.check.state == NSControlStateValueOn, @"old releases selected in safe mode");
+            [self action:nil];
+            NSCAssert(self->confirming && !self->modes.enabled, @"safe release confirmation");
+            [self preview:@"safe-confirm"];
+            [self toggleAll:nil];
+            NSCAssert(!self->confirming && self->modes.enabled, @"back to safe mode");
+            break;
+        }
         self->modes.selectedSegment=1;
         [self changeMode:nil];
         [self preview:@"aggressive"];

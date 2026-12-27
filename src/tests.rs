@@ -131,7 +131,7 @@ fn reassesses_release_retention_and_skips_changed_releases() {
 }
 
 #[test]
-fn safe_select_all_keeps_downloads_products_and_releases() {
+fn safe_select_all_keeps_downloads_products_and_two_latest_releases() {
     let home = Sandbox::new();
     let local = [
         "Library/Caches/go-build/00/object",
@@ -163,15 +163,17 @@ fn safe_select_all_keeps_downloads_products_and_releases() {
         [100000001, 100000002, 100000003].map(|id| home.release(&id.to_string(), id, ".apk"));
     let scan = Scan::run(&home.0);
     let safe: Vec<_> = scan.groups_for(Mode::Safe).collect();
-    assert_eq!(safe.len(), 4);
+    assert_eq!(safe.len(), 5);
+    assert_eq!(safe.iter().filter(|g| g.releases).count(), 1);
     assert_eq!(
         scan.groups_for(Mode::Aggressive).count(),
-        safe.len() + protected.len() + 1
+        safe.len() + protected.len()
     );
     let report = scan.clean(Mode::Safe, u64::MAX, |_| true);
     assert_eq!(report.skipped, 0);
     assert!(local.iter().all(|p| !p.exists()));
-    assert!(protected.iter().chain(&versions).all(|p| p.exists()));
+    assert!(protected.iter().all(|p| p.exists()));
+    assert!(!versions[0].exists() && versions[1].exists() && versions[2].exists());
     let scan = Scan::run(&home.0);
     assert_eq!(scan.groups_for(Mode::Safe).count(), 0);
     assert_eq!(scan.clean(Mode::Safe, u64::MAX, |_| true).bytes, 0);
@@ -179,6 +181,23 @@ fn safe_select_all_keeps_downloads_products_and_releases() {
     assert_eq!(report.skipped, 0);
     assert!(protected.iter().all(|p| !p.exists()));
     assert!(!versions[0].exists() && versions[1].exists() && versions[2].exists());
+}
+
+#[test]
+fn unchecking_releases_in_safe_mode_preserves_all_versions() {
+    let home = Sandbox::new();
+    let versions =
+        [100000001, 100000002, 100000003].map(|id| home.release(&id.to_string(), id, ".apk"));
+    let go = home.file("Library/Caches/go-build/object");
+    let scan = Scan::run(&home.0);
+    let release_index = scan
+        .groups_for(Mode::Safe)
+        .position(|g| g.releases)
+        .unwrap();
+    let report = scan.clean(Mode::Safe, !(1 << release_index), |_| true);
+    assert_eq!(report.skipped, 0);
+    assert!(!go.exists());
+    assert!(versions.iter().all(|p| p.exists()));
 }
 
 #[test]

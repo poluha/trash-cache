@@ -281,7 +281,7 @@ impl Scan {
                 detail: "Останутся по 2 последних каждого типа",
                 symbol: "archivebox.fill",
                 guard: "",
-                minimum_mode: Mode::Aggressive,
+                minimum_mode: Mode::Safe,
                 releases: true,
                 docker: None,
                 roots,
