@@ -1,0 +1,352 @@
+mod releases;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+use std::{
+    ffi::{CString, c_char},
+    path::{Path, PathBuf},
+};
+use tree::{Report, Root};
+
+struct Group {
+    title: &'static str,
+    detail: &'static str,
+    symbol: &'static str,
+    guard: &'static str,
+    releases: bool,
+    roots: Vec<Root>,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct Scan {
+    groups: Vec<Group>,
+    warnings: u64,
+}
+
+impl Scan {
+    fn add(
+        &mut self,
+        title: &'static str,
+        detail: &'static str,
+        symbol: &'static str,
+        guard: &'static str,
+        paths: Vec<PathBuf>,
+    ) {
+        let roots: Vec<_> = paths
+            .into_iter()
+            .filter_map(|path| Root::scan(path, &mut self.warnings))
+            .collect();
+        let bytes = roots.iter().map(|r| r.bytes).sum();
+        if bytes > 0 {
+            self.groups.push(Group {
+                releases: false,
+                title,
+                detail,
+                symbol,
+                guard,
+                roots,
+                bytes,
+            });
+        }
+    }
+
+    fn run(home: &Path) -> Self {
+        let mut scan = Self::default();
+        let paths = |names: &[&str]| names.iter().map(|p| home.join(p)).collect::<Vec<_>>();
+        let caches = |names: &[&str]| {
+            names
+                .iter()
+                .map(|p| home.join("Library/Caches").join(p))
+                .collect::<Vec<_>>()
+        };
+        let dd = home.join("Library/Developer/Xcode/DerivedData");
+        let mut builds = [
+            "ModuleCache.noindex",
+            "CompilationCache.noindex",
+            "SDKStatCaches.noindex",
+            "SymbolCache.noindex",
+        ]
+        .map(|name| dd.join(name))
+        .to_vec();
+        let mut binaries = vec![];
+        for project in tree::subdirs(&dd, &mut scan.warnings) {
+            let name = project.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with("Unsaved_")
+                || !name.rsplit_once('-').is_some_and(|(_, hash)| {
+                    hash.len() == 28 && hash.bytes().all(|b| b.is_ascii_lowercase())
+                })
+            {
+                continue;
+            }
+            for sub in ["Build", "Index.noindex", "TextIndex", "SymbolCache"] {
+                builds.push(project.join(sub));
+            }
+            binaries.push(project.join("SourcePackages/artifacts"));
+        }
+        let xcode = "com.apple.dt.Xcode";
+        scan.add(
+            "Xcode · пакеты",
+            "Бинарные зависимости загрузятся снова",
+            "shippingbox.fill",
+            xcode,
+            binaries,
+        );
+        scan.add(
+            "Xcode · сборки",
+            "Результаты сборок и индексы",
+            "hammer.fill",
+            xcode,
+            builds,
+        );
+        scan.add(
+            "SwiftPM",
+            "Архивы бинарных зависимостей",
+            "swift",
+            xcode,
+            caches(&["org.swift.swiftpm/artifacts"]),
+        );
+        scan.add(
+            "Go",
+            "Кэш компиляции и goimports",
+            "chevron.left.forwardslash.chevron.right",
+            "",
+            caches(&["go-build", "goimports"]),
+        );
+        scan.add(
+            "npm",
+            "Кэш загрузки пакетов",
+            "cube.box.fill",
+            "",
+            paths(&[".npm/_cacache/content-v2", ".npm/_cacache/index-v5"]),
+        );
+        scan.add(
+            "Cargo",
+            "Архивы загруженных крейтов",
+            "shippingbox.fill",
+            "",
+            paths(&[".cargo/registry/cache"]),
+        );
+        scan.add(
+            "Homebrew",
+            "Загруженные установщики",
+            "arrow.down.circle.fill",
+            "",
+            caches(&["Homebrew/downloads"]),
+        );
+        scan.add(
+            "Electron",
+            "Дистрибутивы и сборочные инструменты",
+            "atom",
+            "",
+            caches(&["electron", "electron-builder"]),
+        );
+        scan.add(
+            "Node.js",
+            "Заголовки node-gyp и кэш TypeScript",
+            "hexagon.fill",
+            "",
+            caches(&["node-gyp", "typescript"]),
+        );
+        scan.add(
+            "Yarn",
+            "Кэш загруженных пакетов",
+            "cube.fill",
+            "",
+            caches(&["Yarn/v6"]),
+        );
+        scan.add(
+            "Python",
+            "Загрузки pip и Poetry",
+            "tray.full.fill",
+            "",
+            caches(&[
+                "pip/http",
+                "pip/http-v2",
+                "pip/wheels",
+                "pypoetry/artifacts",
+                "pypoetry/cache",
+            ]),
+        );
+        scan.add(
+            "Gradle",
+            "Локальный кэш сборок",
+            "wrench.and.screwdriver.fill",
+            "",
+            paths(&[".gradle/caches/build-cache-1"]),
+        );
+        for (title, folder, guard) in [
+            ("VS Code", "Code", "com.microsoft.VSCode"),
+            ("Cursor", "Cursor", "com.todesktop.230313mzl4w4u92"),
+        ] {
+            let base = home.join("Library/Application Support").join(folder);
+            scan.add(
+                title,
+                "Кэш интерфейса и скомпилированный код",
+                "macwindow",
+                guard,
+                ["Cache", "Code Cache", "GPUCache", "CachedData"]
+                    .map(|p| base.join(p))
+                    .to_vec(),
+            );
+        }
+        let mut chrome = vec![];
+        for path in tree::subdirs(
+            &home.join("Library/Caches/Google/Chrome"),
+            &mut scan.warnings,
+        ) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name == "Default"
+                || name
+                    .strip_prefix("Profile ")
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            {
+                chrome.extend([path.join("Cache"), path.join("Code Cache")]);
+            }
+        }
+        scan.add(
+            "Google Chrome",
+            "Кэш страниц и скриптов",
+            "globe",
+            "com.google.Chrome",
+            chrome,
+        );
+        let roots = releases::DIR
+            .map(|dir| releases::old(&home.join(dir), &mut scan.warnings))
+            .unwrap_or_default();
+        let bytes = roots.iter().map(|r| r.bytes).sum();
+        if bytes > 0 {
+            scan.groups.push(Group {
+                title: option_env!("CACHE_RELEASE_TITLE").unwrap_or("Старые релизы"),
+                detail: "Останутся по 2 последних каждого типа",
+                symbol: "archivebox.fill",
+                guard: "",
+                releases: true,
+                roots,
+                bytes,
+            });
+        }
+        scan.groups.sort_by_key(|g| std::cmp::Reverse(g.bytes));
+        scan
+    }
+
+    fn clean(&self, mask: u64, mut progress: impl FnMut(usize) -> bool) -> Report {
+        let mut report = Report::default();
+        for (i, g) in self.groups.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                if !progress(i) {
+                    report.skipped += 1;
+                    continue;
+                }
+                if g.releases {
+                    let still_old =
+                        releases::old(g.roots[0].path.parent().unwrap(), &mut report.skipped);
+                    for root in &g.roots {
+                        if still_old.iter().any(|r| r.path == root.path) {
+                            root.clean_release(&mut report);
+                        } else {
+                            report.skipped += 1;
+                        }
+                    }
+                } else {
+                    for root in &g.roots {
+                        root.clean(&mut report);
+                    }
+                }
+            }
+        }
+        report
+    }
+}
+
+unsafe extern "C" {
+    fn menu_run();
+}
+
+fn home() -> PathBuf {
+    std::env::home_dir().expect("Не удалось найти домашний каталог")
+}
+
+fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--scan")) {
+        let scan = Scan::run(&home());
+        for g in scan.groups {
+            println!(
+                "{:8.1} MiB   {}  ({})",
+                g.bytes as f64 / 1048576.,
+                g.title,
+                g.guard
+            );
+            for root in g.roots {
+                println!("             {}", root.path.display());
+            }
+        }
+        println!("Пропущено: {}", scan.warnings);
+    } else {
+        unsafe { menu_run() }
+    }
+}
+
+// AppKit owns one opaque snapshot at a time. The UI copies strings during
+// each callback and never mutates or frees a snapshot used by a worker.
+type Row = extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    u64,
+    bool,
+);
+
+#[unsafe(no_mangle)]
+extern "C" fn scan_new() -> *mut Scan {
+    Box::into_raw(Box::new(Scan::run(&home())))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn scan_list(scan: *const Scan, row: Row) -> u64 {
+    let scan = unsafe { &*scan };
+    for g in &scan.groups {
+        let paths = g
+            .roots
+            .iter()
+            .map(|r| r.path.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let [title, detail, symbol, guard, paths] =
+            [g.title, g.detail, g.symbol, g.guard, &paths].map(|s| CString::new(s).unwrap());
+        row(
+            title.as_ptr(),
+            detail.as_ptr(),
+            symbol.as_ptr(),
+            guard.as_ptr(),
+            paths.as_ptr(),
+            g.bytes,
+            g.releases,
+        );
+    }
+    scan.warnings
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn scan_clean(
+    scan: *const Scan,
+    mask: u64,
+    progress: extern "C" fn(usize) -> bool,
+    skipped: *mut u64,
+) -> u64 {
+    let result = unsafe { &*scan }.clean(mask, |i| progress(i));
+    unsafe {
+        *skipped = result.skipped;
+    }
+    result.bytes
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn scan_free(scan: *mut Scan) {
+    if !scan.is_null() {
+        drop(unsafe { Box::from_raw(scan) })
+    }
+}
