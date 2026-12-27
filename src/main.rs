@@ -264,7 +264,7 @@ impl Scan {
             }
         }
         scan.add(
-            Mode::Aggressive,
+            Mode::Safe,
             "Google Chrome",
             "Кэш страниц и скриптов",
             "globe",

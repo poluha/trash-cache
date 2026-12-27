@@ -134,6 +134,8 @@ fn reassesses_release_retention_and_skips_changed_releases() {
 fn safe_select_all_keeps_downloads_products_and_two_latest_releases() {
     let home = Sandbox::new();
     let local = [
+        "Library/Caches/Google/Chrome/Default/Cache/data",
+        "Library/Caches/Google/Chrome/Default/Code Cache/js/script",
         "Library/Caches/go-build/00/object",
         "Library/Caches/goimports/index",
         "Library/Developer/Xcode/DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa/Index.noindex/abc",
@@ -147,7 +149,6 @@ fn safe_select_all_keeps_downloads_products_and_two_latest_releases() {
         "Library/Developer/Xcode/DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa/SourcePackages/artifacts/pkg/a",
         "Library/Developer/Xcode/DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa/Build/Products/app",
         "Library/Caches/org.swift.swiftpm/artifacts/pkg.zip",
-        "Library/Caches/Google/Chrome/Default/Cache/data",
         "Library/Application Support/Cursor/Cache/data",
         "Library/Application Support/Code/Cache/data",
         "Library/Caches/electron/file.zip",
@@ -163,7 +164,7 @@ fn safe_select_all_keeps_downloads_products_and_two_latest_releases() {
         [100000001, 100000002, 100000003].map(|id| home.release(&id.to_string(), id, ".apk"));
     let scan = Scan::run(&home.0);
     let safe: Vec<_> = scan.groups_for(Mode::Safe).collect();
-    assert_eq!(safe.len(), 5);
+    assert_eq!(safe.len(), 6);
     assert_eq!(safe.iter().filter(|g| g.releases).count(), 1);
     assert_eq!(
         scan.groups_for(Mode::Aggressive).count(),
@@ -214,4 +215,34 @@ fn checkbox_indices_follow_the_filtered_view() {
     assert_eq!(scan.groups_for(Mode::Safe).next().unwrap().title, "Go");
     scan.clean(Mode::Safe, 1, |_| true);
     assert!(pkg.exists() && !go.exists());
+}
+
+#[test]
+fn safe_chrome_cleanup_respects_guard_and_preserves_profile_data() {
+    let home = Sandbox::new();
+    let caches = [
+        "Library/Caches/Google/Chrome/Default/Cache/data",
+        "Library/Caches/Google/Chrome/Profile 2/Code Cache/js/script",
+    ]
+    .map(|p| home.file(p));
+    let keep = [
+        "Library/Application Support/Google/Chrome/Default/History",
+        "Library/Application Support/Google/Chrome/Default/Bookmarks",
+        "Library/Application Support/Google/Chrome/Profile 2/Login Data",
+        "Library/Application Support/Google/Chrome/Profile 2/Network/Cookies",
+        "Library/Caches/Google/Chrome/Default/Other/data",
+        "Library/Caches/Google/Chrome/Profile backup/Cache/data",
+    ]
+    .map(|p| home.file(p));
+    let scan = Scan::run(&home.0);
+    for mode in [Mode::Safe, Mode::Aggressive] {
+        let groups: Vec<_> = scan.groups_for(mode).collect();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].guard, "com.google.Chrome");
+    }
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| false).bytes, 0);
+    assert!(caches.iter().all(|p| p.exists()));
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| true).skipped, 0);
+    assert!(caches.iter().all(|p| !p.exists()));
+    assert!(keep.iter().all(|p| p.exists()));
 }
