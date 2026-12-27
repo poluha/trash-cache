@@ -50,10 +50,10 @@ fn respects_selection_and_protects_sources() {
     ].map(|p|home.file(p));
     let scan = Scan::run(&home.0);
     assert_eq!(scan.groups.len(), 2);
-    assert_eq!(scan.clean(0, |_| true).bytes, 0);
+    assert_eq!(scan.clean(Mode::Aggressive, 0, |_| true).bytes, 0);
     let select = 1 << scan.groups.iter().position(|g| g.title == "Go").unwrap();
-    assert_eq!(scan.clean(select, |_| false).bytes, 0);
-    let report = scan.clean(select, |_| true);
+    assert_eq!(scan.clean(Mode::Aggressive, select, |_| false).bytes, 0);
+    let report = scan.clean(Mode::Aggressive, select, |_| true);
     assert!(report.bytes > 0);
     assert_eq!(report.skipped, 0);
     assert!(!go.parent().unwrap().exists());
@@ -72,7 +72,7 @@ fn excludes_new_and_modified_files_and_swapped_directories() {
     fs::write(&changed, b"changed data").unwrap();
     fs::rename(sub.parent().unwrap(), home.0.join("moved")).unwrap();
     symlink(outside.parent().unwrap(), sub.parent().unwrap()).unwrap();
-    let report = scan.clean(1, |_| true);
+    let report = scan.clean(Mode::Aggressive, 1, |_| true);
     assert_eq!(report.skipped, 2);
     assert!(!old.exists());
     assert!(
@@ -89,7 +89,7 @@ fn refuses_symlinked_ancestor_and_preserves_link_target() {
     symlink(&outside, file.with_file_name("link")).unwrap();
     let scan = Scan::run(&home.0);
     assert_eq!(scan.groups.len(), 1);
-    scan.clean(1, |_| true);
+    scan.clean(Mode::Aggressive, 1, |_| true);
     assert!(outside.exists());
     assert!(!file.exists());
 }
@@ -109,7 +109,7 @@ fn preserves_two_versions_per_format_store_packages_and_unrecognized_files() {
     let newest = home.release("20260102-111111", 100000007, ".apk");
     let scan = Scan::run(&home.0);
     assert_eq!(scan.groups[0].roots.len(), 2);
-    assert_eq!(scan.clean(1, |_| true).skipped, 0);
+    assert_eq!(scan.clean(Mode::Aggressive, 1, |_| true).skipped, 0);
     assert!(!old.parent().unwrap().exists() && !old2.parent().unwrap().exists());
     assert!(
         [mac, mixed, store, unknown, recent, newest]
@@ -126,6 +126,73 @@ fn reassesses_release_retention_and_skips_changed_releases() {
     let scan = Scan::run(&home.0);
     fs::remove_file(&files[3]).unwrap();
     fs::write(&files[0], "new").unwrap();
-    assert_eq!(scan.clean(1, |_| true).skipped, 2);
+    assert_eq!(scan.clean(Mode::Aggressive, 1, |_| true).skipped, 2);
     assert!(files[..3].iter().all(|p| p.exists()));
+}
+
+#[test]
+fn safe_select_all_keeps_downloads_products_and_releases() {
+    let home = Sandbox::new();
+    let local = [
+        "Library/Caches/go-build/00/object",
+        "Library/Caches/goimports/index",
+        "Library/Developer/Xcode/DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa/Index.noindex/abc",
+        "Library/Developer/Xcode/DerivedData/ModuleCache.noindex/abc",
+        "Library/Application Support/Code/Code Cache/js/abc",
+        "Library/Application Support/Cursor/GPUCache/data",
+        "Library/Application Support/Cursor/CachedData/abc",
+    ]
+    .map(|p| home.file(p));
+    let protected = [
+        "Library/Developer/Xcode/DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa/SourcePackages/artifacts/pkg/a",
+        "Library/Developer/Xcode/DerivedData/App-aaaaaaaaaaaaaaaaaaaaaaaaaaaa/Build/Products/app",
+        "Library/Caches/org.swift.swiftpm/artifacts/pkg.zip",
+        "Library/Caches/Google/Chrome/Default/Cache/data",
+        "Library/Application Support/Cursor/Cache/data",
+        "Library/Application Support/Code/Cache/data",
+        "Library/Caches/electron/file.zip",
+        "Library/Caches/node-gyp/file",
+        "Library/Caches/Yarn/v6/package",
+        "Library/Caches/pip/wheels/pkg.whl",
+        "Library/Caches/Homebrew/downloads/installer",
+        ".cargo/registry/cache/crate",
+        ".npm/_cacache/content-v2/pkg",
+        ".gradle/caches/build-cache-1/pkg",
+    ].map(|p|home.file(p));
+    let versions =
+        [100000001, 100000002, 100000003].map(|id| home.release(&id.to_string(), id, ".apk"));
+    let scan = Scan::run(&home.0);
+    let safe: Vec<_> = scan.groups_for(Mode::Safe).collect();
+    assert_eq!(safe.len(), 4);
+    assert_eq!(
+        scan.groups_for(Mode::Aggressive).count(),
+        safe.len() + protected.len() + 1
+    );
+    let report = scan.clean(Mode::Safe, u64::MAX, |_| true);
+    assert_eq!(report.skipped, 0);
+    assert!(local.iter().all(|p| !p.exists()));
+    assert!(protected.iter().chain(&versions).all(|p| p.exists()));
+    let scan = Scan::run(&home.0);
+    assert_eq!(scan.groups_for(Mode::Safe).count(), 0);
+    assert_eq!(scan.clean(Mode::Safe, u64::MAX, |_| true).bytes, 0);
+    let report = scan.clean(Mode::Aggressive, u64::MAX, |_| true);
+    assert_eq!(report.skipped, 0);
+    assert!(protected.iter().all(|p| !p.exists()));
+    assert!(!versions[0].exists() && versions[1].exists() && versions[2].exists());
+}
+
+#[test]
+fn checkbox_indices_follow_the_filtered_view() {
+    let home = Sandbox::new();
+    let pkg = home.file(".cargo/registry/cache/one");
+    home.file(".cargo/registry/cache/two");
+    let go = home.file("Library/Caches/go-build/object");
+    let scan = Scan::run(&home.0);
+    assert_eq!(
+        scan.groups_for(Mode::Aggressive).next().unwrap().title,
+        "Cargo"
+    );
+    assert_eq!(scan.groups_for(Mode::Safe).next().unwrap().title, "Go");
+    scan.clean(Mode::Safe, 1, |_| true);
+    assert!(pkg.exists() && !go.exists());
 }

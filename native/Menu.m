@@ -3,8 +3,9 @@
 
 typedef void (*RowFn)(const char *,const char *,const char *,const char *,const char *,uint64_t,bool);
 extern void *scan_new(void);
-extern uint64_t scan_list(const void *, RowFn);
-extern uint64_t scan_clean(const void *, uint64_t, bool (*)(size_t), uint64_t *);
+extern uint64_t scan_list(const void *, bool, RowFn);
+extern bool docker_unavailable(const void *);
+extern uint64_t scan_clean(const void *, bool, uint64_t, bool (*)(size_t), uint64_t *);
 extern void scan_free(void *);
 
 static const CGFloat W = 404, RowH = 52;
@@ -66,6 +67,9 @@ static NSImageView *icon(NSView *view, NSRect bounds, NSString *name, CGFloat si
     Panel *view;
     NSMutableArray<Item *> *items;
     NSScrollView *list;
+    NSSegmentedControl *modes;
+    NSTextField *explanation;
+    BOOL aggressive, dockerOffline;
     NSTextField *total, *caption, *freeSpace, *hint, *section, *message, *submessage;
     NSProgressIndicator *spinner;
     NSButton *primary, *all, *refresh, *quit;
@@ -116,9 +120,9 @@ static bool progress(size_t index) {
     popover.delegate = self;
     popover.animates = NO;
     popover.contentViewController = [NSViewController new];
-    CGFloat room = NSScreen.mainScreen.visibleFrame.size.height - 300;
-    listH = MAX(3,MIN(7,floor(room / RowH))) * RowH;
-    view = [[Panel alloc] initWithFrame:NSMakeRect(0,0,W,240+listH)];
+    CGFloat room = NSScreen.mainScreen.visibleFrame.size.height - 356;
+    listH = MAX(3,MIN(6,floor(room / RowH))) * RowH;
+    view = [[Panel alloc] initWithFrame:NSMakeRect(0,0,W,296+listH)];
     popover.contentViewController.view = view;
 
     icon(view,NSMakeRect(17,14,24,22),@"trash",16,NSColor.controlAccentColor);
@@ -130,18 +134,29 @@ static bool progress(size_t index) {
     quit.image = symbol(@"power",14);
     quit.toolTip = @"Завершить Trash Cache";
 
-    caption = label(view,NSMakeRect(20,54,170,18),@"Выбрано",12,NSFontWeightMedium);
+    modes = [NSSegmentedControl segmentedControlWithLabels:@[@"Безопасный",@"Агрессивный"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeMode:)];
+    modes.frame = NSMakeRect(15,49,W-30,30);
+    modes.segmentStyle = NSSegmentStyleRounded;
+    modes.selectedSegment = 0;
+    [modes setWidth:0 forSegment:0];
+    [modes setWidth:0 forSegment:1];
+    [modes setAccessibilityLabel:@"Режим очистки"];
+    [view addSubview:modes];
+    explanation = label(view,NSMakeRect(12,85,W-24,18),@"",12,NSFontWeightRegular);
+    explanation.alignment = NSTextAlignmentCenter;
+    caption = label(view,NSMakeRect(20,110,170,18),@"Выбрано",12,NSFontWeightMedium);
     caption.textColor = NSColor.secondaryLabelColor;
-    total = label(view,NSMakeRect(18,70,200,40),@"—",31,NSFontWeightSemibold);
-    freeSpace = label(view,NSMakeRect(200,85,184,20),@"",12,NSFontWeightRegular);
+    total = label(view,NSMakeRect(18,126,200,40),@"—",31,NSFontWeightSemibold);
+    freeSpace = label(view,NSMakeRect(200,141,184,20),@"",12,NSFontWeightRegular);
     freeSpace.alignment = NSTextAlignmentRight;
     freeSpace.textColor = NSColor.secondaryLabelColor;
-    section = label(view,NSMakeRect(20,121,238,18),@"",12,NSFontWeightSemibold);
-    all = button(view,NSMakeRect(W-158,116,140,26),@"",self,@selector(toggleAll:));
+    section = label(view,NSMakeRect(20,177,238,18),@"",12,NSFontWeightSemibold);
+    all = button(view,NSMakeRect(W-158,172,140,26),@"",self,@selector(toggleAll:));
     all.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     all.alignment = NSTextAlignmentRight;
     all.contentTintColor = NSColor.controlAccentColor;
-    list = [[NSScrollView alloc] initWithFrame:NSMakeRect(14,145,W-28,listH)];
+    list = [[NSScrollView alloc] initWithFrame:NSMakeRect(14,201,W-28,listH)];
     list.hasVerticalScroller = YES;
     list.scrollerStyle = NSScrollerStyleOverlay;
     list.drawsBackground = YES;
@@ -150,7 +165,7 @@ static bool progress(size_t index) {
     list.layer.cornerRadius = 12;
     list.layer.masksToBounds = YES;
     [view addSubview:list];
-    hint = label(view,NSMakeRect(12,155+listH,W-24,33),@"",11,NSFontWeightRegular);
+    hint = label(view,NSMakeRect(12,211+listH,W-24,33),@"",11,NSFontWeightRegular);
     hint.textColor = NSColor.secondaryLabelColor;
     hint.alignment = NSTextAlignmentCenter;
     hint.maximumNumberOfLines = 2;
@@ -158,12 +173,12 @@ static bool progress(size_t index) {
     primary = [NSButton buttonWithTitle:@"Очистить" target:self action:@selector(action:)];
     primary.controlSize = NSControlSizeLarge;
     primary.bezelStyle = NSBezelStyleRounded;
-    primary.frame = NSMakeRect(12,187+listH,W-24,42);
+    primary.frame = NSMakeRect(12,243+listH,W-24,42);
     primary.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
     primary.bezelColor = NSColor.controlAccentColor;
     [view addSubview:primary];
 
-    CGFloat mid = 132+listH/2;
+    CGFloat mid = 160+listH/2;
     spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(W/2-14,mid-62,28,28)];
     spinner.style = NSProgressIndicatorStyleSpinning;
     spinner.displayedWhenStopped = NO;
@@ -176,7 +191,7 @@ static bool progress(size_t index) {
     message.alignment = submessage.alignment = NSTextAlignmentCenter;
 #ifdef DEBUG
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--preview"]) {
-        // Preview also exercises normal transient popover behavior.
+        popover.behavior = NSPopoverBehaviorApplicationDefined;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
             [self toggle:nil];
             NSLog(@"Preview started, shown=%d",self->popover.shown);
@@ -192,7 +207,10 @@ static bool progress(size_t index) {
 - (void)quit:(id)sender { if (!busy) [NSApp terminate:nil]; }
 - (void)toggle:(id)sender {
     if (popover.shown) { [popover performClose:nil]; return; }
-    if (!busy && !pendingResult) [self rescan:nil];
+    if (!busy && !pendingResult) {
+        modes.selectedSegment = 0;
+        [self rescan:nil];
+    }
     pendingResult = NO;
     [NSApp activateIgnoringOtherApps:YES];
     [popover showRelativeToRect:status.button.bounds ofView:status.button preferredEdge:NSRectEdgeMinY];
@@ -204,10 +222,11 @@ static bool progress(size_t index) {
     list.documentView = nil;
 }
 - (void)popoverDidClose:(NSNotification *)note {
+    modes.selectedSegment = 0;
     if (!busy) [self discard];
 }
 - (void)mode:(BOOL)showList {
-    caption.hidden = total.hidden = section.hidden = all.hidden = list.hidden = hint.hidden = !showList;
+    modes.hidden = explanation.hidden = caption.hidden = total.hidden = section.hidden = all.hidden = list.hidden = hint.hidden = !showList;
     message.hidden = submessage.hidden = showList;
     primary.hidden = busy;
     refresh.enabled = quit.enabled = !busy;
@@ -218,10 +237,11 @@ static bool progress(size_t index) {
 - (void)rescan:(id)sender {
     if (busy) return;
     [self discard];
+    if (finished) modes.selectedSegment = 0;
     busy = YES; confirming = finished = NO;
     [self mode:NO];
     message.stringValue = @"Проверяю диск…";
-    submessage.stringValue = @"Ищу кэши и старые релизы";
+    submessage.stringValue = @"Проверяю папки и кэш Docker";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         void *result = scan_new();
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -231,19 +251,35 @@ static bool progress(size_t index) {
             NSLog(@"Scan completed, shown=%d",self->popover.shown);
 #endif
             if (!self->popover.shown) { [self discard]; return; }
-            self->warnings = scan_list(result,appendRow);
-            if (!self->items.count) {
-                [self done:self->warnings ? @"Часть папок недоступна" : @"Всё чисто" detail:@"Нет доступных файлов для очистки"];
-                return;
-            }
-            [self render:YES];
+            self->dockerOffline = docker_unavailable(result);
+            [self changeMode:nil];
+#ifdef DEBUG
+            if ([NSProcessInfo.processInfo.arguments containsObject:@"--preview"]) [self testModes];
+#endif
         });
     });
+}
+- (void)changeMode:(id)sender {
+    if (!snapshot || busy || confirming) return;
+    aggressive = modes.selectedSegment == 1;
+    [items removeAllObjects];
+    warnings = scan_list(snapshot,aggressive,appendRow);
+    explanation.stringValue = aggressive ? @"Могут потребоваться сеть и повторная загрузка пакетов" :
+        @"Скачанные пакеты, образы и релизы сохранятся";
+    explanation.textColor = aggressive ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
+    [self render:YES];
 }
 - (void)render:(BOOL)reset {
     [self mode:YES];
     confirming = NO;
+    modes.enabled = YES;
     Panel *doc = [[Panel alloc] initWithFrame:NSMakeRect(0,0,list.contentSize.width,MAX(listH,items.count*RowH))];
+    if (!items.count) {
+        NSTextField *empty = label(doc,NSMakeRect(6,listH/2-18,doc.bounds.size.width-12,44),
+            aggressive ? @"Нечего очищать" : @"Локальных кэшей для очистки нет",13,NSFontWeightMedium);
+        empty.alignment = NSTextAlignmentCenter;
+        empty.textColor = NSColor.secondaryLabelColor;
+    }
     NSUInteger index=0;
     for (Item *item in items) {
         CGFloat y = RowH*index++, w=doc.bounds.size.width;
@@ -276,26 +312,34 @@ static bool progress(size_t index) {
     list.documentView = doc;
     [doc scrollPoint:NSZeroPoint];
     [self changed:nil];
-#ifdef DEBUG
-    if ([NSProcessInfo.processInfo.arguments containsObject:@"--preview"]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
-            [self preview:@"list"];
-            [self toggleAll:nil];
-            NSCAssert(!self->primary.enabled,@"select none");
-            [self toggleAll:nil];
-            for (Item *item in self->items) if (item.releaseGroup) {
-                [self confirm:item];
-                [self preview:@"confirm"];
-                [self toggleAll:nil];
-                NSCAssert(!self->confirming,@"back");
-                break;
-            }
-            [NSApp terminate:nil];
-        });
-    }
-#endif
 }
 #ifdef DEBUG
+- (void)testModes {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
+        NSCAssert(!self->aggressive,@"starts in safe mode");
+        NSString *safe = self->total.stringValue;
+        [self preview:@"list"];
+        [self toggleAll:nil];
+        NSCAssert(!self->primary.enabled,@"select none");
+        [self toggleAll:nil];
+        NSCAssert([self->total.stringValue isEqual:safe],@"select all safe");
+        self->modes.selectedSegment=1;
+        [self changeMode:nil];
+        [self preview:@"aggressive"];
+        for (Item *item in self->items) if (item.releaseGroup) {
+            [self action:nil];
+            NSCAssert(self->confirming && !self->modes.enabled,@"release confirmation");
+            [self preview:@"confirm"];
+            [self toggleAll:nil];
+            NSCAssert(!self->confirming && self->modes.enabled,@"back");
+            break;
+        }
+        self->modes.selectedSegment=0;
+        [self changeMode:nil];
+        NSCAssert(!self->aggressive && [self->total.stringValue isEqual:safe],@"safe total restored");
+        [NSApp terminate:nil];
+    });
+}
 - (void)preview:(NSString *)name {
     [view displayIfNeeded];
     NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
@@ -317,9 +361,11 @@ static bool progress(size_t index) {
     all.enabled = enabled>0;
     primary.title = @"Очистить";
     primary.enabled = selected>0;
-    primary.bezelColor = NSColor.controlAccentColor;
-    hint.stringValue = warnings ? [NSString stringWithFormat:@"Пропущено при проверке: %llu. Остановите сборки.\nФайлы удаляются без Корзины.",warnings] :
-        @"Перед очисткой остановите сборки.\nФайлы удаляются без Корзины.";
+    primary.bezelColor = aggressive ? NSColor.systemOrangeColor : NSColor.controlAccentColor;
+    NSString *statusLine = dockerOffline ? @"Docker недоступен. Запустите его и обновите список." :
+        @"Перед очисткой остановите сборки.";
+    if (warnings) statusLine = [NSString stringWithFormat:@"Пропущено при проверке: %llu. Остановите сборки.",warnings];
+    hint.stringValue = [statusLine stringByAppendingString:@"\nФайлы удаляются без Корзины."];
 }
 - (void)toggleAll:(id)sender {
     if (confirming) { [self render:NO]; return; }
@@ -330,6 +376,7 @@ static bool progress(size_t index) {
 }
 - (void)confirm:(Item *)item {
     confirming = YES;
+    modes.enabled = NO;
     NSArray *paths = [item.paths componentsSeparatedByString:@"\n"];
     section.stringValue = [NSString stringWithFormat:@"Старые релизы (%lu)",paths.count];
     all.title = @"Назад";
@@ -349,7 +396,7 @@ static bool progress(size_t index) {
     primary.bezelColor = NSColor.systemRedColor;
 }
 - (void)action:(id)sender {
-    if (busy) return;
+    if (busy || (!finished && !snapshot)) return;
     if (finished) { [self rescan:nil]; return; }
     uint64_t mask=0;
     Item *release=nil;
@@ -376,12 +423,13 @@ static bool progress(size_t index) {
     message.stringValue = @"Очищаю…";
     submessage.stringValue = @"";
     void *result=snapshot;
+    bool includeDownloads=aggressive;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         uint64_t skipped = 0;
-        uint64_t bytes = scan_clean(result,mask,progress,&skipped);
+        uint64_t bytes = scan_clean(result,includeDownloads,mask,progress,&skipped);
         NSString *detail = skipped ?
             [NSString stringWithFormat:@"Пропущено объектов: %llu.\nОни изменились, недоступны или заняты.",skipped] :
-            @"При следующей сборке кэши создадутся заново.";
+            (includeDownloads ? @"При сборке может понадобиться повторная загрузка пакетов." : @"Пакеты сохранены. Первая сборка может занять больше времени.");
         dispatch_async(dispatch_get_main_queue(), ^{
             [self done:[@"Удалено " stringByAppendingString:sizeText(bytes)] detail:detail];
         });

@@ -1,3 +1,4 @@
+mod docker;
 mod releases;
 #[cfg(test)]
 mod tests;
@@ -9,12 +10,30 @@ use std::{
 };
 use tree::{Report, Root};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Safe,
+    Aggressive,
+}
+
+impl Mode {
+    fn from_aggressive(aggressive: bool) -> Self {
+        if aggressive {
+            Self::Aggressive
+        } else {
+            Self::Safe
+        }
+    }
+}
+
 struct Group {
+    minimum_mode: Mode,
     title: &'static str,
     detail: &'static str,
     symbol: &'static str,
     guard: &'static str,
     releases: bool,
+    docker: Option<docker::Batch>,
     roots: Vec<Root>,
     bytes: u64,
 }
@@ -23,11 +42,13 @@ struct Group {
 struct Scan {
     groups: Vec<Group>,
     warnings: u64,
+    docker_unavailable: bool,
 }
 
 impl Scan {
     fn add(
         &mut self,
+        minimum_mode: Mode,
         title: &'static str,
         detail: &'static str,
         symbol: &'static str,
@@ -41,7 +62,9 @@ impl Scan {
         let bytes = roots.iter().map(|r| r.bytes).sum();
         if bytes > 0 {
             self.groups.push(Group {
+                minimum_mode,
                 releases: false,
+                docker: None,
                 title,
                 detail,
                 symbol,
@@ -62,7 +85,7 @@ impl Scan {
                 .collect::<Vec<_>>()
         };
         let dd = home.join("Library/Developer/Xcode/DerivedData");
-        let mut builds = [
+        let mut indexes = [
             "ModuleCache.noindex",
             "CompilationCache.noindex",
             "SDKStatCaches.noindex",
@@ -71,6 +94,7 @@ impl Scan {
         .map(|name| dd.join(name))
         .to_vec();
         let mut binaries = vec![];
+        let mut builds = vec![];
         for project in tree::subdirs(&dd, &mut scan.warnings) {
             let name = project.file_name().unwrap_or_default().to_string_lossy();
             if name.starts_with("Unsaved_")
@@ -80,27 +104,39 @@ impl Scan {
             {
                 continue;
             }
-            for sub in ["Build", "Index.noindex", "TextIndex", "SymbolCache"] {
-                builds.push(project.join(sub));
+            builds.push(project.join("Build"));
+            for sub in ["Index.noindex", "TextIndex", "SymbolCache"] {
+                indexes.push(project.join(sub));
             }
             binaries.push(project.join("SourcePackages/artifacts"));
         }
         let xcode = "com.apple.dt.Xcode";
         scan.add(
+            Mode::Safe,
+            "Xcode · индексы",
+            "Локальные индексы и кэш компиляции",
+            "hammer.fill",
+            xcode,
+            indexes,
+        );
+        scan.add(
+            Mode::Aggressive,
             "Xcode · пакеты",
-            "Бинарные зависимости загрузятся снова",
+            "Возможна повторная загрузка и настройка пакетов",
             "shippingbox.fill",
             xcode,
             binaries,
         );
         scan.add(
+            Mode::Aggressive,
             "Xcode · сборки",
-            "Результаты сборок и индексы",
+            "Продукты сборок и промежуточные файлы",
             "hammer.fill",
             xcode,
             builds,
         );
         scan.add(
+            Mode::Aggressive,
             "SwiftPM",
             "Архивы бинарных зависимостей",
             "swift",
@@ -108,6 +144,7 @@ impl Scan {
             caches(&["org.swift.swiftpm/artifacts"]),
         );
         scan.add(
+            Mode::Safe,
             "Go",
             "Кэш компиляции и goimports",
             "chevron.left.forwardslash.chevron.right",
@@ -115,6 +152,7 @@ impl Scan {
             caches(&["go-build", "goimports"]),
         );
         scan.add(
+            Mode::Aggressive,
             "npm",
             "Кэш загрузки пакетов",
             "cube.box.fill",
@@ -122,6 +160,7 @@ impl Scan {
             paths(&[".npm/_cacache/content-v2", ".npm/_cacache/index-v5"]),
         );
         scan.add(
+            Mode::Aggressive,
             "Cargo",
             "Архивы загруженных крейтов",
             "shippingbox.fill",
@@ -129,6 +168,7 @@ impl Scan {
             paths(&[".cargo/registry/cache"]),
         );
         scan.add(
+            Mode::Aggressive,
             "Homebrew",
             "Загруженные установщики",
             "arrow.down.circle.fill",
@@ -136,6 +176,7 @@ impl Scan {
             caches(&["Homebrew/downloads"]),
         );
         scan.add(
+            Mode::Aggressive,
             "Electron",
             "Дистрибутивы и сборочные инструменты",
             "atom",
@@ -143,6 +184,7 @@ impl Scan {
             caches(&["electron", "electron-builder"]),
         );
         scan.add(
+            Mode::Aggressive,
             "Node.js",
             "Заголовки node-gyp и кэш TypeScript",
             "hexagon.fill",
@@ -150,6 +192,7 @@ impl Scan {
             caches(&["node-gyp", "typescript"]),
         );
         scan.add(
+            Mode::Aggressive,
             "Yarn",
             "Кэш загруженных пакетов",
             "cube.fill",
@@ -157,6 +200,7 @@ impl Scan {
             caches(&["Yarn/v6"]),
         );
         scan.add(
+            Mode::Aggressive,
             "Python",
             "Загрузки pip и Poetry",
             "tray.full.fill",
@@ -170,6 +214,7 @@ impl Scan {
             ]),
         );
         scan.add(
+            Mode::Aggressive,
             "Gradle",
             "Локальный кэш сборок",
             "wrench.and.screwdriver.fill",
@@ -182,13 +227,26 @@ impl Scan {
         ] {
             let base = home.join("Library/Application Support").join(folder);
             scan.add(
+                Mode::Safe,
                 title,
-                "Кэш интерфейса и скомпилированный код",
+                "Скомпилированный код и кэш GPU",
                 "macwindow",
                 guard,
-                ["Cache", "Code Cache", "GPUCache", "CachedData"]
+                ["Code Cache", "GPUCache", "CachedData"]
                     .map(|p| base.join(p))
                     .to_vec(),
+            );
+            scan.add(
+                Mode::Aggressive,
+                if folder == "Code" {
+                    "VS Code · сеть"
+                } else {
+                    "Cursor · сеть"
+                },
+                "Кэш загруженных ресурсов",
+                "network",
+                guard,
+                vec![base.join("Cache")],
             );
         }
         let mut chrome = vec![];
@@ -206,6 +264,7 @@ impl Scan {
             }
         }
         scan.add(
+            Mode::Aggressive,
             "Google Chrome",
             "Кэш страниц и скриптов",
             "globe",
@@ -222,24 +281,36 @@ impl Scan {
                 detail: "Останутся по 2 последних каждого типа",
                 symbol: "archivebox.fill",
                 guard: "",
+                minimum_mode: Mode::Aggressive,
                 releases: true,
+                docker: None,
                 roots,
                 bytes,
             });
         }
+        scan.docker_unavailable = docker::scan(home, &mut scan.groups);
         scan.groups.sort_by_key(|g| std::cmp::Reverse(g.bytes));
         scan
     }
 
-    fn clean(&self, mask: u64, mut progress: impl FnMut(usize) -> bool) -> Report {
+    // Keep the checkbox indices and the cleanup mask in the same filtered order.
+    fn groups_for(&self, mode: Mode) -> impl Iterator<Item = &Group> {
+        self.groups
+            .iter()
+            .filter(move |g| mode == Mode::Aggressive || g.minimum_mode == Mode::Safe)
+    }
+
+    fn clean(&self, mode: Mode, mask: u64, mut progress: impl FnMut(usize) -> bool) -> Report {
         let mut report = Report::default();
-        for (i, g) in self.groups.iter().enumerate() {
+        for (i, g) in self.groups_for(mode).enumerate() {
             if mask & (1 << i) != 0 {
                 if !progress(i) {
                     report.skipped += 1;
                     continue;
                 }
-                if g.releases {
+                if let Some(batch) = &g.docker {
+                    batch.clean(mode, &mut report);
+                } else if g.releases {
                     let still_old =
                         releases::old(g.roots[0].path.parent().unwrap(), &mut report.skipped);
                     for root in &g.roots {
@@ -273,10 +344,14 @@ fn main() {
         let scan = Scan::run(&home());
         for g in scan.groups {
             println!(
-                "{:8.1} MiB   {}  ({})",
+                "{:8.1} MiB   {}  [{}]",
                 g.bytes as f64 / 1048576.,
                 g.title,
-                g.guard
+                if g.minimum_mode == Mode::Safe {
+                    "оба режима"
+                } else {
+                    "только агрессивный"
+                }
             );
             for root in g.roots {
                 println!("             {}", root.path.display());
@@ -306,15 +381,23 @@ extern "C" fn scan_new() -> *mut Scan {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn scan_list(scan: *const Scan, row: Row) -> u64 {
+unsafe extern "C" fn docker_unavailable(scan: *const Scan) -> bool {
+    unsafe { &*scan }.docker_unavailable
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn scan_list(scan: *const Scan, aggressive: bool, row: Row) -> u64 {
     let scan = unsafe { &*scan };
-    for g in &scan.groups {
-        let paths = g
+    for g in scan.groups_for(Mode::from_aggressive(aggressive)) {
+        let mut paths = g
             .roots
             .iter()
             .map(|r| r.path.to_string_lossy())
             .collect::<Vec<_>>()
             .join("\n");
+        if g.docker.is_some() {
+            paths = "Docker Desktop · BuildKit\nОбразы, контейнеры и тома сохранятся".to_string();
+        }
         let [title, detail, symbol, guard, paths] =
             [g.title, g.detail, g.symbol, g.guard, &paths].map(|s| CString::new(s).unwrap());
         row(
@@ -333,11 +416,12 @@ unsafe extern "C" fn scan_list(scan: *const Scan, row: Row) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn scan_clean(
     scan: *const Scan,
+    aggressive: bool,
     mask: u64,
     progress: extern "C" fn(usize) -> bool,
     skipped: *mut u64,
 ) -> u64 {
-    let result = unsafe { &*scan }.clean(mask, |i| progress(i));
+    let result = unsafe { &*scan }.clean(Mode::from_aggressive(aggressive), mask, |i| progress(i));
     unsafe {
         *skipped = result.skipped;
     }
