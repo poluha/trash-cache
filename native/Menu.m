@@ -9,6 +9,9 @@ extern uint64_t scan_list(const void *, bool, RowFn);
 extern bool docker_unavailable(const void *);
 extern uint64_t scan_clean(const void *, bool, uint64_t, bool (*)(size_t), uint64_t *);
 extern void scan_free(void *);
+typedef void (*UsageFn)(void *,const char *,const char *,const char *,uint64_t);
+extern bool usage_list(size_t,void *,UsageFn);
+extern void usage_cancel(size_t);
 
 static const CGFloat W = 404, RowH = 52;
 static NSString *sizeText(uint64_t bytes) {
@@ -63,6 +66,16 @@ static NSImageView *icon(NSView *view, NSRect bounds, NSString *name, CGFloat si
 }
 @end
 
+static void appendUsage(void *context,const char *title,const char *note,const char *path,uint64_t bytes) {
+    void (^append)(Item *) = (__bridge void (^)(Item *))context;
+    Item *item = [Item new];
+    item.title = @(title);
+    item.detail = @(note);
+    item.paths = @(path);
+    item.bytes = bytes;
+    append(item);
+}
+
 @interface Controller : NSObject <NSApplicationDelegate,NSPopoverDelegate> {
     NSStatusItem *status;
     NSPopover *popover;
@@ -70,7 +83,12 @@ static NSImageView *icon(NSView *view, NSRect bounds, NSString *name, CGFloat si
     NSView *memory;
     NSSegmentedControl *tabs;
     NSMutableArray<Item *> *items;
-    NSScrollView *list;
+    NSScrollView *list, *usageList;
+    NSButton *usageButton;
+    NSTextField *usageTitle, *usageHint;
+    BOOL showingUsage, measuring, usageReady;
+    NSUInteger generation;
+    NSSet<NSString *> *unchecked;
     NSSegmentedControl *modes;
     NSTextField *explanation;
     BOOL aggressive, dockerOffline;
@@ -81,6 +99,9 @@ static NSImageView *icon(NSView *view, NSRect bounds, NSString *name, CGFloat si
     CGFloat listH;
     BOOL busy, confirming, finished, pendingResult;
     uint64_t warnings;
+#ifdef DEBUG
+    BOOL previewRefreshed;
+#endif
 }
 - (BOOL)progress:(NSUInteger)index;
 - (void)append:(Item *)item;
@@ -144,7 +165,8 @@ static bool progress(size_t index) {
     [root addSubview:tabs];
     refresh = button(root,NSMakeRect(W-80,10,30,30),@"",self,@selector(rescan:));
     refresh.image = symbol(@"arrow.clockwise",14);
-    refresh.toolTip = @"Проверить заново";
+    refresh.toolTip = @"Обновить диск и ОЗУ";
+    [refresh setAccessibilityLabel:@"Обновить диск и ОЗУ"];
     quit = button(root,NSMakeRect(W-46,10,30,30),@"",self,@selector(quit:));
     quit.image = symbol(@"power",14);
     quit.toolTip = @"Завершить Trash Cache";
@@ -166,6 +188,24 @@ static bool progress(size_t index) {
     freeSpace = label(view,NSMakeRect(200,141,184,20),@"",12,NSFontWeightRegular);
     freeSpace.alignment = NSTextAlignmentRight;
     freeSpace.textColor = NSColor.secondaryLabelColor;
+    usageButton = button(view,NSMakeRect(196,104,189,27),@"Что занимает место  ›",self,@selector(toggleUsage:));
+    usageButton.alignment = NSTextAlignmentRight;
+    usageButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    usageButton.contentTintColor = NSColor.controlAccentColor;
+    usageTitle = label(view,NSMakeRect(19,109,185,22),@"Занято на диске",15,NSFontWeightSemibold);
+    usageList = [[NSScrollView alloc] initWithFrame:NSMakeRect(14,145,W-28,listH+83)];
+    usageList.hasVerticalScroller = YES;
+    usageList.scrollerStyle = NSScrollerStyleOverlay;
+    usageList.backgroundColor = NSColor.controlBackgroundColor;
+    usageList.wantsLayer = YES;
+    usageList.layer.cornerRadius = 12;
+    usageList.layer.masksToBounds = YES;
+    [view addSubview:usageList];
+    usageHint = label(view,NSMakeRect(14,237+listH,W-28,48),@"",11,NSFontWeightRegular);
+    usageHint.alignment = NSTextAlignmentCenter;
+    usageHint.maximumNumberOfLines = 3;
+    usageHint.lineBreakMode = NSLineBreakByWordWrapping;
+    usageHint.textColor = NSColor.secondaryLabelColor;
     section = label(view,NSMakeRect(20,177,238,18),@"",12,NSFontWeightSemibold);
     all = button(view,NSMakeRect(W-158,172,140,26),@"",self,@selector(toggleAll:));
     all.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
@@ -211,7 +251,7 @@ static bool progress(size_t index) {
             [self toggle:nil];
             NSLog(@"Preview started, shown=%d",self->popover.shown);
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC),dispatch_get_main_queue(), ^{exit(2);});
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,90*NSEC_PER_SEC),dispatch_get_main_queue(), ^{exit(2);});
     }
 #endif
 }
@@ -219,11 +259,85 @@ static bool progress(size_t index) {
     if (!popover.shown) [self toggle:nil];
     return YES;
 }
+- (void)clearUsage {
+    usage_cancel(++generation);
+    measuring = usageReady = NO;
+    usageList.documentView = nil;
+}
+- (void)toggleUsage:(id)sender {
+    if (confirming || busy || !snapshot) return;
+    showingUsage = !showingUsage;
+    [self mode:YES];
+    if (showingUsage) [self measureUsage];
+}
+- (void)measureUsage {
+    if (measuring || usageReady) return;
+    measuring = YES;
+    NSUInteger request = generation;
+    usageHint.stringValue = @"Считаю объёмы папок и Docker… Можно вернуться к очистке.";
+    Panel *placeholder = [[Panel alloc] initWithFrame:usageList.contentView.bounds];
+    NSTextField *loading = label(placeholder,NSMakeRect(0,NSMidY(placeholder.bounds)-12,placeholder.bounds.size.width,24),@"Проверяю диск…",15,NSFontWeightMedium);
+    loading.alignment = NSTextAlignmentCenter;
+    usageList.documentView = placeholder;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        NSMutableArray<Item *> *rows = [NSMutableArray array];
+        __attribute__((objc_precise_lifetime)) void (^append)(Item *) = ^(Item *row) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (request != self->generation) return;
+                [rows addObject:row];
+                [rows sortUsingComparator:^NSComparisonResult(Item *a,Item *b) {
+                    return [@(b.bytes) compare:@(a.bytes)];
+                }];
+                [self showUsage:rows partial:NO];
+            });
+        };
+        BOOL partial = usage_list(request,(__bridge void *)append,appendUsage);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (request != self->generation) return;
+            self->measuring = NO;
+            self->usageReady = YES;
+            [self showUsage:rows partial:partial];
+        });
+    });
+}
+- (void)showUsage:(NSArray<Item *> *)rows partial:(BOOL)partial {
+    CGFloat w = usageList.contentSize.width;
+    Panel *doc = [[Panel alloc] initWithFrame:NSMakeRect(0,0,w,MAX(usageList.contentSize.height,rows.count*61))];
+    CGFloat y = 0;
+    for (Item *item in rows) {
+        NSTextField *name = label(doc,NSMakeRect(13,y+7,w-120,19),item.title,13,NSFontWeightSemibold);
+        NSTextField *size = label(doc,NSMakeRect(w-101,y+7,88,19),sizeText(item.bytes),13,NSFontWeightMedium);
+        size.alignment = NSTextAlignmentRight;
+        NSTextField *detail = label(doc,NSMakeRect(13,y+26,w-26,17),item.detail,11,NSFontWeightRegular);
+        detail.textColor = NSColor.secondaryLabelColor;
+        name.toolTip = size.toolTip = detail.toolTip = item.paths.length ? item.paths : item.detail;
+        NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(13,y+47,MAX(2,(w-26)*item.bytes/rows.firstObject.bytes),4)];
+        bar.wantsLayer = YES;
+        bar.layer.cornerRadius = 2;
+        bar.layer.backgroundColor = (item.paths.length ? NSColor.controlAccentColor : NSColor.systemTealColor).CGColor;
+        [doc addSubview:bar];
+        y += 61;
+    }
+    NSPoint pos = usageList.contentView.bounds.origin;
+    usageList.documentView = doc;
+    [doc scrollPoint:pos];
+    if (measuring) return;
+    usageHint.stringValue = !rows.count ? @"Нет доступных данных" :
+        [@"Только просмотр. Объёмы Docker могут пересекаться.\n" stringByAppendingString:
+            partial ? @"Часть данных недоступна." : @"Наведите на папку, чтобы увидеть путь."];
+#ifdef DEBUG
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"--usage-preview"]) {
+        [self preview:@"usage"];
+        [self toggleUsage:nil];
+        NSCAssert(!list.hidden && !primary.hidden,@"back to cleanup");
+        [NSApp terminate:nil];
+    }
+#endif
+}
 - (void)changeTab:(id)sender {
     BOOL ram = tabs.selectedSegment == 1;
     view.hidden = ram;
-    refresh.enabled = ram || !busy;
-    refresh.toolTip = ram ? @"Обновить показатели памяти" : @"Проверить заново";
+    refresh.enabled = !busy;
     if (ram) {
         if (!memory) memory = memory_pane(NSMakeRect(0,49,W,root.bounds.size.height-49));
         if (!memory.superview) [root addSubview:memory];
@@ -252,22 +366,50 @@ static bool progress(size_t index) {
     tabs.selectedSegment = 0;
     [self changeTab:nil];
     memory = nil;
+    showingUsage = NO;
+    unchecked = nil;
+    [self clearUsage];
     modes.selectedSegment = 0;
     if (!busy) [self discard];
 }
 - (void)mode:(BOOL)showList {
     modes.hidden = explanation.hidden = caption.hidden = total.hidden = section.hidden = all.hidden = list.hidden = hint.hidden = !showList;
     message.hidden = submessage.hidden = showList;
-    primary.hidden = busy;
-    refresh.enabled = view.hidden || !busy;
+    usageButton.hidden = !showList;
+    usageTitle.hidden = usageList.hidden = usageHint.hidden = !showList || !showingUsage;
+    usageButton.title = showingUsage ? @"‹  К очистке" : @"Что занимает место  ›";
+    primary.hidden = busy || (showList && showingUsage);
+    freeSpace.hidden = showList && showingUsage;
+    if (showList && showingUsage) {
+        caption.hidden = total.hidden = section.hidden = all.hidden = list.hidden = hint.hidden = YES;
+        modes.hidden = YES;
+        explanation.hidden = YES;
+        usageTitle.frame = NSMakeRect(19,57,185,22);
+        usageButton.frame = NSMakeRect(196,51,189,27);
+        usageList.frame = NSMakeRect(14,89,W-28,listH+139);
+    } else {
+        usageButton.frame = NSMakeRect(196,104,189,27);
+    }
+    refresh.enabled = !busy;
     quit.enabled = !busy;
     if (busy) [spinner startAnimation:nil]; else [spinner stopAnimation:nil];
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfFileSystemForPath:NSHomeDirectory() error:nil];
     freeSpace.stringValue = attrs ? [@"Свободно " stringByAppendingString:sizeText([attrs[NSFileSystemFreeSize] unsignedLongLongValue])] : @"";
 }
 - (void)rescan:(id)sender {
-    if (view.hidden) { refresh_memory(memory); return; }
     if (busy) return;
+    if (sender) {
+        if (!memory) memory = memory_pane(NSMakeRect(0,49,W,root.bounds.size.height-49));
+        refresh_memory(memory);
+    }
+    if (sender && snapshot) {
+        NSMutableSet *names = [NSMutableSet set];
+        for (Item *item in items) {
+            if (item.check.enabled && !item.check.state) [names addObject:item.title];
+        }
+        unchecked = names;
+    }
+    [self clearUsage];
     [self discard];
     if (finished) modes.selectedSegment = 0;
     busy = YES; confirming = finished = NO;
@@ -285,6 +427,8 @@ static bool progress(size_t index) {
             if (!self->popover.shown) { [self discard]; return; }
             self->dockerOffline = docker_unavailable(result);
             [self changeMode:nil];
+            self->unchecked = nil;
+            if (self->showingUsage) [self measureUsage];
 #ifdef DEBUG
             if ([NSProcessInfo.processInfo.arguments containsObject:@"--preview"]) [self testModes];
 #endif
@@ -316,7 +460,7 @@ static bool progress(size_t index) {
     for (Item *item in items) {
         CGFloat y = RowH*index++, w=doc.bounds.size.width;
         BOOL locked = item.locked;
-        BOOL selected = reset || item.check.state == NSControlStateValueOn;
+        BOOL selected = reset ? ![unchecked containsObject:item.title] : item.check.state == NSControlStateValueOn;
         NSButton *box = [NSButton checkboxWithTitle:@"" target:self action:@selector(changed:)];
         box.frame = NSMakeRect(11,y+16,20,20);
         box.enabled = !locked;
@@ -349,20 +493,33 @@ static bool progress(size_t index) {
 - (void)testModes {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
         NSCAssert(!self->aggressive,@"starts in safe mode");
+        if (self->previewRefreshed) {
+            self->tabs.selectedSegment = 0;
+            [self changeTab:nil];
+            NSCAssert(!self->primary.enabled,@"previously disabled choices preserved");
+            [self toggleAll:nil];
+        }
         NSString *safe = self->total.stringValue;
         [self preview:@"list"];
         [self toggleAll:nil];
-        NSCAssert(!self->primary.enabled,@"select none");
+        NSCAssert(!self->primary.enabled,@"select none and preserve after refresh");
         void *scan = self->snapshot;
         self->tabs.selectedSegment = 1;
         [self changeTab:nil];
-        [self rescan:nil];
         NSCAssert(self->view.hidden && self->memory.window == self->root.window,@"same popover");
         [self preview:@"ram"];
         self->tabs.selectedSegment = 0;
         [self changeTab:nil];
         NSCAssert(!self->view.hidden && !self->memory.superview,@"memory detached");
         NSCAssert(self->snapshot == scan && !self->busy && !self->primary.enabled,@"disk selection retained");
+        if (!self->previewRefreshed) {
+            self->previewRefreshed = YES;
+            self->tabs.selectedSegment = 1;
+            [self changeTab:nil];
+            [self rescan:self->refresh];
+            NSCAssert(self->busy && self->view.hidden,@"refresh from memory scans disk");
+            return;
+        }
         [self toggleAll:nil];
         NSCAssert([self->total.stringValue isEqual:safe],@"select all safe");
         for (Item *item in self->items) if (item.releaseGroup) {
@@ -388,7 +545,10 @@ static bool progress(size_t index) {
         self->modes.selectedSegment=0;
         [self changeMode:nil];
         NSCAssert(!self->aggressive && [self->total.stringValue isEqual:safe],@"safe total restored");
-        [NSApp terminate:nil];
+        if ([NSProcessInfo.processInfo.arguments containsObject:@"--usage-preview"]) {
+            [self toggleUsage:nil];
+            NSCAssert(self->primary.hidden && self->list.hidden,@"read-only view");
+        } else [NSApp terminate:nil];
     });
 }
 - (void)preview:(NSString *)name {
@@ -427,6 +587,7 @@ static bool progress(size_t index) {
 }
 - (void)confirm:(Item *)item {
     confirming = YES;
+    usageButton.hidden = YES;
     modes.enabled = NO;
     NSArray *paths = [item.paths componentsSeparatedByString:@"\n"];
     section.stringValue = [NSString stringWithFormat:@"Старые релизы (%lu)",paths.count];
@@ -447,7 +608,7 @@ static bool progress(size_t index) {
     primary.bezelColor = NSColor.systemRedColor;
 }
 - (void)action:(id)sender {
-    if (view.hidden || busy || (!finished && !snapshot)) return;
+    if (view.hidden || showingUsage || busy || (!finished && !snapshot)) return;
     if (finished) { [self rescan:nil]; return; }
     uint64_t mask=0;
     Item *release=nil;
@@ -470,6 +631,7 @@ static bool progress(size_t index) {
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--preview"]) return;
 #endif
     busy=YES;
+    [self clearUsage];
     [self mode:NO];
     message.stringValue = @"Очищаю…";
     submessage.stringValue = @"";

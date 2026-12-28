@@ -1,9 +1,11 @@
+mod buildx;
 mod docker;
 mod memory;
 mod releases;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod usage;
 
 use std::{
     ffi::{CString, c_char},
@@ -35,6 +37,8 @@ struct Group {
     guard: &'static str,
     releases: bool,
     docker: Option<docker::Batch>,
+    exports: Vec<buildx::Export>,
+    incremental: bool,
     roots: Vec<Root>,
     bytes: u64,
 }
@@ -66,6 +70,8 @@ impl Scan {
                 minimum_mode,
                 releases: false,
                 docker: None,
+                exports: vec![],
+                incremental: false,
                 title,
                 detail,
                 symbol,
@@ -111,7 +117,87 @@ impl Scan {
             }
             binaries.push(project.join("SourcePackages/artifacts"));
         }
+        let projects = tree::subdirs(&home.join("workspace"), &mut scan.warnings);
+        let mut rust = vec![];
+        let mut exports = vec![];
+        let mut project_indexes = vec![];
+        for project in &projects {
+            for profile in ["debug", "release"] {
+                if let Some(root) =
+                    Root::incremental(project.join("target").join(profile).join("incremental"))
+                {
+                    rust.push(root);
+                }
+            }
+            for dir in tree::subdirs(&project.join(".cache/buildx"), &mut scan.warnings) {
+                if let Some(export) = buildx::Export::scan(&dir) {
+                    exports.push(export);
+                }
+            }
+            for dir in tree::subdirs(&project.join("web/ios/DerivedData"), &mut scan.warnings) {
+                if dir.file_name().and_then(|n| n.to_str()).is_some_and(|s| {
+                    s.len() == 36
+                        && s.bytes().enumerate().all(|(i, b)| {
+                            if matches!(i, 8 | 13 | 18 | 23) {
+                                b == b'-'
+                            } else {
+                                b.is_ascii_hexdigit()
+                            }
+                        })
+                }) && tree::regular(&dir.join("info.plist")).is_some()
+                {
+                    project_indexes.extend(
+                        [
+                            "Index.noindex",
+                            "ModuleCache.noindex",
+                            "SDKStatCaches.noindex",
+                            "CompilationCache.noindex",
+                            "SymbolCache.noindex",
+                        ]
+                        .map(|name| dir.join(name)),
+                    );
+                }
+            }
+        }
+        if !rust.is_empty() {
+            scan.groups.push(Group {
+                minimum_mode: Mode::Safe,
+                title: "Rust · компиляция",
+                detail: "Промежуточный кэш Cargo в проектах",
+                symbol: "hammer.fill",
+                guard: "",
+                releases: false,
+                docker: None,
+                exports: vec![],
+                incremental: true,
+                bytes: rust.iter().map(|r| r.bytes).sum(),
+                roots: rust,
+            });
+        }
+        if !exports.is_empty() {
+            scan.groups.push(Group {
+                minimum_mode: Mode::Safe,
+                title: "Buildx · старые слои",
+                detail: "Локальный кэш прошлых сборок",
+                symbol: "shippingbox.fill",
+                guard: "",
+                releases: false,
+                docker: None,
+                incremental: false,
+                bytes: exports.iter().map(buildx::Export::bytes).sum(),
+                exports,
+                roots: vec![],
+            });
+        }
         let xcode = "com.apple.dt.Xcode";
+        scan.add(
+            Mode::Safe,
+            "Xcode · проекты",
+            "Индексы в папках проектов iOS",
+            "hammer.fill",
+            xcode,
+            project_indexes,
+        );
         scan.add(
             Mode::Safe,
             "Xcode · индексы",
@@ -227,6 +313,20 @@ impl Scan {
             ("Cursor", "Cursor", "com.todesktop.230313mzl4w4u92"),
         ] {
             let base = home.join("Library/Application Support").join(folder);
+            if folder == "Cursor" {
+                let partitions = tree::subdirs(&base.join("Partitions"), &mut scan.warnings);
+                scan.add(
+                    Mode::Safe,
+                    "Cursor · разделы",
+                    "Кэш кода и GPU встроенного браузера",
+                    "macwindow",
+                    guard,
+                    partitions
+                        .iter()
+                        .flat_map(|d| ["Code Cache", "GPUCache"].map(|n| d.join(n)))
+                        .collect(),
+                );
+            }
             scan.add(
                 Mode::Safe,
                 title,
@@ -285,6 +385,8 @@ impl Scan {
                 minimum_mode: Mode::Safe,
                 releases: true,
                 docker: None,
+                exports: vec![],
+                incremental: false,
                 roots,
                 bytes,
             });
@@ -311,6 +413,14 @@ impl Scan {
                 }
                 if let Some(batch) = &g.docker {
                     batch.clean(mode, &mut report);
+                } else if !g.exports.is_empty() {
+                    for export in &g.exports {
+                        export.clean(&mut report);
+                    }
+                } else if g.incremental {
+                    for root in &g.roots {
+                        root.clean_incremental(&mut report);
+                    }
                 } else if g.releases {
                     let still_old =
                         releases::old(g.roots[0].path.parent().unwrap(), &mut report.skipped);
@@ -342,6 +452,10 @@ fn home() -> PathBuf {
 
 fn main() {
     let arg = std::env::args_os().nth(1);
+    if arg.as_deref() == Some(std::ffi::OsStr::new("--usage")) {
+        usage::print(&home());
+        return;
+    }
     if matches!(
         arg.as_deref().and_then(|a| a.to_str()),
         Some("--memory" | "--ram-trial")
@@ -365,6 +479,9 @@ fn main() {
                     "только агрессивный"
                 }
             );
+            for e in g.exports {
+                println!("             {}", e.dir.display());
+            }
             for root in g.roots {
                 println!("             {}", root.path.display());
             }
@@ -405,6 +522,7 @@ unsafe extern "C" fn scan_list(scan: *const Scan, aggressive: bool, row: Row) ->
             .roots
             .iter()
             .map(|r| r.path.to_string_lossy())
+            .chain(g.exports.iter().map(|e| e.dir.to_string_lossy()))
             .collect::<Vec<_>>()
             .join("\n");
         if g.docker.is_some() {

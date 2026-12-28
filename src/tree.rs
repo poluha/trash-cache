@@ -18,6 +18,16 @@ fn open(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(FLAGS).open(path)
 }
 
+pub fn regular(path: &Path) -> Option<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.nlink() == 1).then_some(file)
+}
+
 fn child(parent: &File, name: &CStr) -> io::Result<File> {
     // All child names come from readdir, with "." and ".." excluded.
     let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), FLAGS | libc::O_RDONLY) };
@@ -129,12 +139,14 @@ impl Stamp {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct Tree {
     inode: u64,
     files: Vec<(CString, Stamp)>,
     dirs: Vec<(CString, Tree)>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Root {
     pub path: PathBuf,
     dev: u64,
@@ -146,6 +158,16 @@ pub struct Root {
 pub struct Report {
     pub bytes: u64,
     pub skipped: u64,
+}
+
+fn cargo_lock(path: &Path) -> Option<File> {
+    let profile = path.parent()?;
+    let target = profile.parent()?;
+    regular(&target.parent()?.join("Cargo.toml"))?;
+    regular(&target.join(".rustc_info.json"))?;
+    let lock = regular(&profile.join(".cargo-lock"))?;
+    lock.try_lock().ok()?;
+    Some(lock)
 }
 
 impl Root {
@@ -173,9 +195,71 @@ impl Root {
         })
     }
 
+    pub fn retain_blobs(&mut self, keep: impl Fn(&str) -> bool) {
+        self.tree
+            .files
+            .retain(|(n, s)| s.regular && n.to_str().is_ok_and(&keep));
+        self.tree.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.bytes = self.tree.files.iter().map(|(_, s)| s.bytes()).sum();
+    }
+
+    pub fn incremental(path: PathBuf) -> Option<Self> {
+        let _lock = cargo_lock(&path)?;
+        // Object files hard-linked to deps are deliberately excluded by scan.
+        let mut root = Self::scan(path, &mut 0)?;
+        root.tree.files.clear();
+        root.bytes = 0;
+        root.tree.dirs.retain_mut(|(name, krate)| {
+            if !name.to_str().is_ok_and(|s| {
+                s.rsplit_once('-').is_some_and(|(_, h)| {
+                    h.len() == 13 && h.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            }) {
+                return false;
+            }
+            krate.files.clear();
+            krate.dirs.retain_mut(|(name, session)| {
+                if !name.to_bytes().starts_with(b"s-")
+                    || name.to_bytes().ends_with(b"-working")
+                    || !session.dirs.is_empty()
+                {
+                    return false;
+                }
+                session.files.retain(|(n, s)| {
+                    s.regular
+                        && n.to_str().is_ok_and(|n| {
+                            n.ends_with(".o")
+                                || n.ends_with(".rmeta")
+                                || matches!(
+                                    n,
+                                    "dep-graph.bin" | "query-cache.bin" | "work-products.bin"
+                                )
+                        })
+                });
+                root.bytes += session.files.iter().map(|(_, s)| s.bytes()).sum::<u64>();
+                !session.files.is_empty()
+            });
+            !krate.dirs.is_empty()
+        });
+        (root.bytes > 0).then_some(root)
+    }
+
+    pub fn clean_incremental(&self, result: &mut Report) {
+        let Some(_lock) = cargo_lock(&self.path) else {
+            result.skipped += 1;
+            return;
+        };
+        if open(&self.path)
+            .and_then(|dir| self.tree.clean(&dir, self.dev, result, false))
+            .is_err()
+        {
+            result.skipped += 1;
+        }
+    }
+
     pub fn clean(&self, result: &mut Report) {
         if open(&self.path)
-            .and_then(|dir| self.tree.clean(&dir, self.dev, result))
+            .and_then(|dir| self.tree.clean(&dir, self.dev, result, true))
             .is_err()
         {
             result.skipped += 1;
@@ -237,7 +321,7 @@ impl Tree {
         tree
     }
 
-    fn clean(&self, dir: &File, dev: u64, report: &mut Report) -> io::Result<()> {
+    fn clean(&self, dir: &File, dev: u64, report: &mut Report, prune: bool) -> io::Result<()> {
         let meta = dir.metadata()?;
         if meta.dev() != dev || meta.ino() != self.inode {
             return Err(io::Error::other("directory changed"));
@@ -257,14 +341,15 @@ impl Tree {
         }
         for (name, subtree) in &self.dirs {
             let ok = child(dir, name)
-                .and_then(|sub| subtree.clean(&sub, dev, report))
+                .and_then(|sub| subtree.clean(&sub, dev, report, prune))
                 .is_ok()
                 && stat(dir, name)
                     .is_ok_and(|s| s.st_dev as u64 == dev && s.st_ino == subtree.inode);
             // AT_REMOVEDIR can never remove a nonempty directory.
             if !ok
-                || unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
-                    != 0
+                || prune
+                    && unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
+                        != 0
             {
                 report.skipped += 1;
             }
@@ -309,7 +394,7 @@ impl Root {
             {
                 return Err(io::Error::other("release changed"));
             }
-            self.tree.clean(&dir, self.dev, report)?;
+            self.tree.clean(&dir, self.dev, report, true)?;
             if stat(&parent, &name)?.st_ino != self.tree.inode
                 || unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
                     != 0

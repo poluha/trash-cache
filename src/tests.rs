@@ -246,3 +246,133 @@ fn safe_chrome_cleanup_respects_guard_and_preserves_profile_data() {
     assert!(caches.iter().all(|p| !p.exists()));
     assert!(keep.iter().all(|p| p.exists()));
 }
+
+#[test]
+fn project_indexes_and_cursor_partitions_respect_guards() {
+    let home = Sandbox::new();
+    let dd = "workspace/demo/web/ios/DerivedData/01234567-1234-1234-1234-123456789abc";
+    let cursor = "Library/Application Support/Cursor/Partitions/web";
+    let keep = [
+        home.file(&format!("{dd}/info.plist")),
+        home.file(&format!("{dd}/SourcePackages/artifacts/download")),
+        home.file(&format!("{dd}/Build/Products/demo")),
+        home.file("workspace/demo/web/ios/DerivedData/scratch/Index.noindex/file"),
+        home.file(&format!("{cursor}/IndexedDB/database")),
+        home.file(&format!("{cursor}/Cache/network")),
+        home.file("Library/Application Support/Cursor/User/globalStorage/state.vscdb"),
+    ];
+    let remove = [
+        home.file(&format!("{dd}/Index.noindex/index")),
+        home.file(&format!("{cursor}/Code Cache/code")),
+        home.file(&format!("{cursor}/GPUCache/data")),
+    ];
+    let scan = Scan::run(&home.0);
+    let groups: Vec<_> = scan.groups_for(Mode::Safe).collect();
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().any(|g| g.guard == "com.apple.dt.Xcode"));
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.guard == "com.todesktop.230313mzl4w4u92")
+    );
+    assert_eq!(scan.clean(Mode::Safe, u64::MAX, |_| false).bytes, 0);
+    assert!(remove.iter().all(|p| p.exists()));
+    assert_eq!(scan.clean(Mode::Safe, u64::MAX, |_| true).skipped, 0);
+    assert!(keep.iter().all(|p| p.exists()));
+    assert!(remove.iter().all(|p| !p.exists()));
+}
+
+#[test]
+fn cargo_skips_locked_builds_hardlinks_and_unknown_files() {
+    let home = Sandbox::new();
+    let project = "workspace/demo";
+    let profile = format!("{project}/target/debug");
+    let dir = format!("{profile}/incremental/demo-0123456789abc/s-testing-session");
+    let obj = home.file(&format!("{dir}/code.o"));
+    assert!(!Scan::run(&home.0).groups.iter().any(|g| g.incremental));
+    home.file(&format!("{project}/Cargo.toml"));
+    home.file(&format!("{project}/target/.rustc_info.json"));
+    let lock = home.file(&format!("{profile}/.cargo-lock"));
+    let dep = home.file(&format!("{profile}/deps/linked.o"));
+    let linked = obj.with_file_name("linked.o");
+    fs::hard_link(&dep, &linked).unwrap();
+    let keep = [
+        linked,
+        dep,
+        home.file(&format!("{dir}/memo.txt")),
+        home.file(&format!("{profile}/program")),
+        home.file(&format!("{dir}-working/test.o")),
+    ];
+    let scan = Scan::run(&home.0);
+    assert_eq!(scan.groups_for(Mode::Safe).count(), 1);
+    let busy = std::fs::File::open(lock).unwrap();
+    busy.try_lock().unwrap();
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| true).skipped, 1);
+    assert!(obj.exists());
+    drop(busy);
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| true).skipped, 0);
+    assert!(!obj.exists());
+    assert!(keep.iter().all(|p| p.exists()));
+}
+
+#[test]
+fn local_exports_preserve_all_tags_and_skip_changes_or_busy_stores() {
+    use serde_json::json;
+    let home = Sandbox::new();
+    let dir = home.0.join("workspace/demo/.cache/buildx/api");
+    let blobs = dir.join("blobs/sha256");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::create_dir(dir.join("ingest")).unwrap();
+    fs::write(dir.join("cache.lock"), "").unwrap();
+    fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+    let blob = |id: char, kind: &str, content: &str| {
+        let name = id.to_string().repeat(64);
+        fs::write(blobs.join(&name), content).unwrap();
+        json!({"mediaType":kind,"digest":format!("sha256:{name}"),"size":content.len()})
+    };
+    let layer = |c| blob(c, "application/vnd.oci.image.layer.v1.tar+gzip", "layer");
+    let shared = layer('a');
+    let first = layer('b');
+    let second = layer('c');
+    let old = layer('d');
+    let config = blob('e', "application/vnd.buildkit.cacheconfig.v0", "{}");
+    let kind = "application/vnd.oci.image.manifest.v1+json";
+    let manifest = |id, layers: serde_json::Value| {
+        blob(
+            id,
+            kind,
+            &json!({"schemaVersion":2,"mediaType":kind,"config":config,"layers":layers})
+                .to_string(),
+        )
+    };
+    let saved = manifest('1', json!([first, shared]));
+    let extra = manifest('2', json!([second]));
+    let stale = manifest('3', json!([shared, second, old]));
+    let index = dir.join("index.json");
+    let tags = |entries: serde_json::Value| {
+        fs::write(&index,json!({"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":entries}).to_string()).unwrap()
+    };
+    let path = |c: char| blobs.join(c.to_string().repeat(64));
+    let unknown = home.file("workspace/demo/.cache/buildx/api/blobs/sha256/unrelated");
+    tags(json!([saved, extra]));
+    let scan = Scan::run(&home.0);
+    assert_eq!(scan.groups_for(Mode::Safe).count(), 1);
+    assert_eq!(scan.clean(Mode::Safe, 0, |_| true).bytes, 0);
+    let busy = fs::File::open(dir.join("cache.lock")).unwrap();
+    busy.try_lock().unwrap();
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| true).skipped, 1);
+    drop(busy);
+    tags(json!([saved, extra, stale]));
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| true).skipped, 1);
+    assert!(Scan::run(&home.0).groups.is_empty());
+    assert!(path('d').exists());
+    fs::write(&index, "broken").unwrap();
+    assert!(Scan::run(&home.0).groups.is_empty());
+    tags(json!([saved, extra]));
+    let result = Scan::run(&home.0).clean(Mode::Safe, 1, |_| true);
+    assert!(result.bytes > 0);
+    assert_eq!(result.skipped, 0);
+    assert!(!path('d').exists() && !path('3').exists());
+    assert!(unknown.exists() && index.exists());
+    assert!("abce12".chars().all(|c| path(c).exists()));
+}

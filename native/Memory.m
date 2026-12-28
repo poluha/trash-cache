@@ -57,6 +57,7 @@ static NSTextField *metric(NSView *view, CGFloat x, CGFloat y, NSString *title, 
     NSDateFormatter *formatter;
 }
 - (void)syncVisibility;
+- (void)readOnce;
 @end
 
 @implementation MemoryPane
@@ -125,6 +126,9 @@ static NSTextField *metric(NSView *view, CGFloat x, CGFloat y, NSString *title, 
 }
 - (void)sample:(NSTimer *)sender {
     if (![self canPoll]) { [self stop]; return; }
+    [self readOnce];
+}
+- (void)readOnce {
     LiveReading reading=ram_read(total);
     available.stringValue=amount(reading.freeBytes);
     compressed.stringValue=amount(reading.compressed);
@@ -155,4 +159,4 @@ static NSTextField *metric(NSView *view, CGFloat x, CGFloat y, NSString *title, 
 @end
 
 NSView *memory_pane(NSRect frame) { return [[MemoryPane alloc] initWithFrame:frame]; }
-void refresh_memory(NSView *pane) { [(MemoryPane *)pane syncVisibility]; }
+void refresh_memory(NSView *pane) { [(MemoryPane *)pane readOnce]; }

@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const CLI: &str = "/Applications/Docker.app/Contents/Resources/bin/docker";
+pub(crate) const CLI: &str = "/Applications/Docker.app/Contents/Resources/bin/docker";
 const FORMAT: &str = "{{.ID}}|{{.Type}}|{{.Reclaimable}}|{{.Shared}}|{{.Size}}|{{.UsageCount}}";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +142,8 @@ fn add_groups(home: &Path, groups: &mut Vec<Group>, entries: Vec<Entry>) {
             releases: false,
             roots: vec![],
             bytes: records.iter().map(|r| r.bytes).sum(),
+            exports: vec![],
+            incremental: false,
             docker: Some(Batch {
                 home: home.to_owned(),
                 records,
