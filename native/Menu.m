@@ -221,8 +221,8 @@ static bool progress(size_t index) {
     usageSpinner.displayedWhenStopped = NO;
     [usageSpinner setAccessibilityLabel:@"Сканирование диска"];
     [view addSubview:usageSpinner];
-    usageStage = label(view,NSMakeRect(41,85,W-145,19),@"",12,NSFontWeightMedium);
-    usageCount = label(view,NSMakeRect(W-102,85,84,19),@"",12,NSFontWeightMedium);
+    usageStage = label(view,NSMakeRect(41,85,W-165,19),@"",12,NSFontWeightMedium);
+    usageCount = label(view,NSMakeRect(W-122,85,104,19),@"",12,NSFontWeightMedium);
     usageCount.alignment = NSTextAlignmentRight;
     usageCount.textColor = NSColor.secondaryLabelColor;
     usageList = [[NSScrollView alloc] initWithFrame:NSMakeRect(14,113,W-28,listH+115)];
@@ -305,6 +305,7 @@ static bool progress(size_t index) {
 #ifdef DEBUG
     if (step == count && [NSProcessInfo.processInfo.arguments containsObject:@"--usage-preview"]) {
         NSCAssert(!usageStage.hidden && !usageCount.hidden && usageTitle.hidden,@"progress stays visible through last stage");
+        NSCAssert(usageCount.intrinsicContentSize.width <= usageCount.bounds.size.width,@"stage count fits");
         [self preview:@"scanning"];
     }
 #endif

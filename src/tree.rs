@@ -1,5 +1,6 @@
 //! A scan records a tree of names relative to directory descriptors. Cleaning
 //! reopens the same directories and unlinks only unchanged entries in that tree.
+pub mod codex;
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::{File, OpenOptions},
@@ -151,6 +152,7 @@ pub struct Root {
     pub path: PathBuf,
     dev: u64,
     tree: Tree,
+    go_marker: Option<Stamp>,
     pub bytes: u64,
 }
 
@@ -191,6 +193,7 @@ impl Root {
             path,
             dev: meta.dev(),
             tree,
+            go_marker: None,
             bytes,
         })
     }
@@ -258,8 +261,16 @@ impl Root {
     }
 
     pub fn clean(&self, result: &mut Report) {
+        if self.go_marker.is_some() && codex::marker(&self.path) != self.go_marker {
+            result.skipped += 1;
+            return;
+        }
+        // Keep Go's bucket directories and all non-cache content intact.
         if open(&self.path)
-            .and_then(|dir| self.tree.clean(&dir, self.dev, result, true))
+            .and_then(|dir| {
+                self.tree
+                    .clean(&dir, self.dev, result, self.go_marker.is_none())
+            })
             .is_err()
         {
             result.skipped += 1;

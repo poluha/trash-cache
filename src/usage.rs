@@ -169,6 +169,11 @@ fn read(
             "Включая кэш Go и SwiftPM",
         ),
         (".gradle", "Gradle", "Пакеты, инструменты и сборки"),
+        (
+            "Documents/Codex",
+            "Codex · задачи",
+            "Вся папка, включая результаты и кэш Go",
+        ),
         ("workspace", "Проекты", "Все папки в ~/workspace"),
     ];
     let include_docker = Path::new(crate::docker::CLI).is_file();
@@ -311,6 +316,26 @@ mod tests {
             assert!(!name.is_empty());
             assert_eq!((*i, *n), (index + 1, total));
         }
+    }
+
+    #[test]
+    fn codex_usage_counts_outputs_even_without_go_caches() {
+        let home = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("trash-cache-usage-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let folder = home.join("Documents/Codex");
+        let outputs = folder.join("2026-01-02/demo/outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        std::fs::write(outputs.join("result"), [17; 4096]).unwrap();
+        let mut rows = vec![];
+        super::read(&home, 0, |row| rows.push(row.clone()), |_, _, _| {});
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, folder.to_str().unwrap());
+        assert_eq!(rows[0].title, "Codex · задачи");
+        assert!(rows[0].bytes > 0);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

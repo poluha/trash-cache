@@ -64,6 +64,18 @@ impl Scan {
             .into_iter()
             .filter_map(|path| Root::scan(path, &mut self.warnings))
             .collect();
+        self.add_roots(minimum_mode, title, detail, symbol, guard, roots);
+    }
+
+    fn add_roots(
+        &mut self,
+        minimum_mode: Mode,
+        title: &'static str,
+        detail: &'static str,
+        symbol: &'static str,
+        guard: &'static str,
+        roots: Vec<Root>,
+    ) {
         let bytes = roots.iter().map(|r| r.bytes).sum();
         if bytes > 0 {
             self.groups.push(Group {
@@ -237,6 +249,15 @@ impl Scan {
             "chevron.left.forwardslash.chevron.right",
             "",
             caches(&["go-build", "goimports"]),
+        );
+        let codex_go = tree::codex::go_caches(home, &mut scan.warnings);
+        scan.add_roots(
+            Mode::Safe,
+            "Codex · кэш Go",
+            "Только кэш компиляции в задачах",
+            "chevron.left.forwardslash.chevron.right",
+            "",
+            codex_go,
         );
         scan.add(
             Mode::Aggressive,

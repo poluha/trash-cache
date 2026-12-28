@@ -376,3 +376,82 @@ fn local_exports_preserve_all_tags_and_skip_changes_or_busy_stores() {
     assert!(unknown.exists() && index.exists());
     assert!("abce12".chars().all(|c| path(c).exists()));
 }
+
+const GO_README: &str = "This directory holds cached build artifacts from the Go build system.\n";
+const TASK: &str = "Documents/Codex/2026-01-02/demo";
+
+#[test]
+fn codex_only_cleans_selected_go_entries() {
+    let home = Sandbox::new();
+    let cache = format!("{TASK}/work/check/go-cache");
+    let readme = home.file(&format!("{cache}/README"));
+    fs::write(&readme, GO_README).unwrap();
+    let hash = "ab".repeat(32);
+    let data = home.file(&format!("{cache}/ab/{hash}-d"));
+    let action = home.file(&format!("{cache}/ab/{hash}-a"));
+    let unrelated = home.file(&format!("{cache}/ab/{hash}-other"));
+    let keep = [
+        format!("{TASK}/outputs/result.dmg"),
+        format!("{TASK}/work/fix.patch"),
+        format!("{TASK}/work/src/main.go"),
+        format!("{cache}/ab/main.go"),
+        format!("{cache}/ab/sub/{hash}-d"),
+        format!("{cache}/cd/{hash}-a"),
+        format!("{cache}/fuzz/ab/{hash}-d"),
+        format!("{cache}/trim.txt"),
+    ]
+    .map(|p| home.file(&p));
+    let link = home.0.join(format!("{cache}/ab/ab{}-a", "1".repeat(62)));
+    symlink(&keep[0], &link).unwrap();
+    let hard = home.0.join(format!("{cache}/ab/ab{}-d", "2".repeat(62)));
+    fs::hard_link(&keep[1], &hard).unwrap();
+    let scan = Scan::run(&home.0);
+    assert_eq!(scan.groups.len(), 1);
+    let group = scan.groups_for(Mode::Safe).next().unwrap();
+    assert_eq!(group.title, "Codex · кэш Go");
+    assert_eq!(group.roots.len(), 1);
+    assert_eq!(scan.clean(Mode::Safe, 0, |_| true).bytes, 0);
+    assert!(data.exists() && action.exists());
+
+    let new = home.file(&format!("{cache}/ab/ab{}-d", "3".repeat(62)));
+    let report = scan.clean(Mode::Safe, 1, |_| true);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.bytes, group.bytes);
+    assert!(!data.exists() && !action.exists());
+    assert!(new.exists() && unrelated.exists() && link.is_symlink() && hard.exists());
+    assert!(readme.exists() && keep.iter().all(|p| p.exists()));
+}
+
+#[test]
+fn codex_rechecks_go_marker_and_preserves_changed_entries_and_unrelated_paths() {
+    let home = Sandbox::new();
+    let hash = "aa".repeat(32);
+    let cache = format!("{TASK}/work/gocache");
+    let entry = home.file(&format!("{cache}/aa/{hash}-a"));
+    let readme = home.file(&format!("{cache}/README"));
+    for dir in [
+        format!("{TASK}/outputs/go-cache"),
+        format!("{TASK}/work/src/deep/go-cache"),
+        "Documents/Codex/archive/demo/work/go-cache".to_owned(),
+    ] {
+        fs::write(home.file(&format!("{dir}/README")), GO_README).unwrap();
+        home.file(&format!("{dir}/aa/{hash}-d"));
+    }
+    symlink(
+        home.0.join(format!("{TASK}/outputs/go-cache")),
+        home.0.join(format!("{TASK}/work/go-build")),
+    )
+    .unwrap();
+    assert!(Scan::run(&home.0).groups.is_empty());
+    fs::write(&readme, GO_README).unwrap();
+    let scan = Scan::run(&home.0);
+    fs::write(&readme, "project README").unwrap();
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| true).skipped, 1);
+    assert!(entry.exists());
+    fs::write(&readme, GO_README).unwrap();
+    let scan = Scan::run(&home.0);
+    fs::write(&entry, "new build").unwrap();
+    let report = scan.clean(Mode::Aggressive, 1, |_| true);
+    assert_eq!((report.bytes, report.skipped), (0, 1));
+    assert!(entry.exists());
+}
