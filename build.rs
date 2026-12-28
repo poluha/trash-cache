@@ -1,7 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=native/Menu.m");
     println!("cargo:rerun-if-changed=releases.local");
     let config = PathBuf::from("releases.local");
     if config.exists() {
@@ -25,27 +24,31 @@ fn main() {
         println!("cargo:rustc-env=CACHE_RELEASE_PREFIX={product}-");
         println!("cargo:rustc-env=CACHE_RELEASE_TITLE={product} · релизы");
     }
-    let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("Menu.o");
-    let mut clang = Command::new("xcrun");
-    clang.args([
-        "clang",
-        "-fobjc-arc",
-        "-Wall",
-        "-O2",
-        "-mmacosx-version-min=13.0",
-    ]);
-    if env::var("PROFILE").unwrap() == "debug" {
-        clang.arg("-DDEBUG");
+    for name in ["Menu", "Memory"] {
+        let source = format!("native/{name}.m");
+        println!("cargo:rerun-if-changed={source}");
+        let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}.o"));
+        let mut clang = Command::new("xcrun");
+        clang.args([
+            "clang",
+            "-fobjc-arc",
+            "-Wall",
+            "-O2",
+            "-mmacosx-version-min=13.0",
+        ]);
+        if env::var("PROFILE").unwrap() == "debug" {
+            clang.arg("-DDEBUG");
+        }
+        assert!(
+            clang
+                .args(["-c", &source, "-o"])
+                .arg(&object)
+                .status()
+                .unwrap()
+                .success()
+        );
+        println!("cargo:rustc-link-arg={}", object.display());
     }
-    assert!(
-        clang
-            .args(["-c", "native/Menu.m", "-o"])
-            .arg(&object)
-            .status()
-            .unwrap()
-            .success()
-    );
-    println!("cargo:rustc-link-arg={}", object.display());
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rustc-link-lib=framework=Foundation");

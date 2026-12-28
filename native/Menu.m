@@ -3,6 +3,7 @@
 
 typedef void (*RowFn)(const char *,const char *,const char *,const char *,const char *,uint64_t,bool);
 extern void *scan_new(void);
+extern void show_memory(void);
 extern uint64_t scan_list(const void *, bool, RowFn);
 extern bool docker_unavailable(const void *);
 extern uint64_t scan_clean(const void *, bool, uint64_t, bool (*)(size_t), uint64_t *);
@@ -111,7 +112,7 @@ static bool progress(size_t index) {
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     status = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     status.button.image = symbol(@"trash",16);
-    status.button.toolTip = @"Trash Cache — очистка диска";
+    status.button.toolTip = @"Trash Cache — диск и память";
     status.button.target = self;
     status.button.action = @selector(toggle:);
     items = [NSMutableArray array];
@@ -126,7 +127,14 @@ static bool progress(size_t index) {
     popover.contentViewController.view = view;
 
     icon(view,NSMakeRect(17,14,24,22),@"trash",16,NSColor.controlAccentColor);
-    label(view,NSMakeRect(46,15,212,22),@"Trash Cache",15,NSFontWeightSemibold);
+    label(view,NSMakeRect(46,15,176,22),@"Trash Cache",15,NSFontWeightSemibold);
+    NSButton *memory = button(view,NSMakeRect(W-165,10,78,30),@" ОЗУ",self,@selector(openMemory:));
+    memory.image = symbol(@"memorychip",14);
+    memory.imagePosition = NSImageLeft;
+    memory.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    memory.contentTintColor = NSColor.controlAccentColor;
+    memory.toolTip = @"Оперативная память";
+    [memory setAccessibilityLabel:@"Оперативная память"];
     refresh = button(view,NSMakeRect(W-80,10,30,30),@"",self,@selector(rescan:));
     refresh.image = symbol(@"arrow.clockwise",14);
     refresh.toolTip = @"Проверить заново";
@@ -203,6 +211,10 @@ static bool progress(size_t index) {
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     if (!popover.shown) [self toggle:nil];
     return YES;
+}
+- (void)openMemory:(id)sender {
+    [popover performClose:nil];
+    show_memory();
 }
 - (void)quit:(id)sender { if (!busy) [NSApp terminate:nil]; }
 - (void)toggle:(id)sender {

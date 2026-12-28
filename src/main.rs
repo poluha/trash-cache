@@ -1,4 +1,5 @@
 mod docker;
+mod memory;
 mod releases;
 #[cfg(test)]
 mod tests;
@@ -340,6 +341,17 @@ fn home() -> PathBuf {
 }
 
 fn main() {
+    let arg = std::env::args_os().nth(1);
+    if matches!(
+        arg.as_deref().and_then(|a| a.to_str()),
+        Some("--memory" | "--ram-trial")
+    ) {
+        if let Err(message) = memory::probe::cli(arg.unwrap() == "--ram-trial") {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--scan")) {
         let scan = Scan::run(&home());
         for g in scan.groups {

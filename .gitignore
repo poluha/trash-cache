@@ -3,3 +3,8 @@
 .DS_Store
 
 /releases.local
+
+/output/ram/
+/tmp/pdfs/
+
+/output/pdf/ram-protocol.pdf
