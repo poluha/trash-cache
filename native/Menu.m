@@ -365,7 +365,7 @@ static bool progress(size_t index) {
         NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(13,y+47,MAX(2,(w-26)*item.bytes/rows.firstObject.bytes),4)];
         bar.wantsLayer = YES;
         bar.layer.cornerRadius = 2;
-        bar.layer.backgroundColor = (item.paths.length ? NSColor.controlAccentColor : NSColor.systemTealColor).CGColor;
+        bar.layer.backgroundColor = NSColor.controlAccentColor.CGColor;
         [doc addSubview:bar];
         y += 61;
     }
