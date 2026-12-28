@@ -40,50 +40,44 @@ static NSTextField *field(NSView *parent,NSRect frame,NSString *text,CGFloat siz
 }
 
 static NSTextField *metric(NSView *view, CGFloat x, CGFloat y, NSString *title, NSString *description) {
-    MemoryCard *card=[[MemoryCard alloc] initWithFrame:NSMakeRect(x,y,198,98)];
+    MemoryCard *card=[[MemoryCard alloc] initWithFrame:NSMakeRect(x,y,178,98)];
     [view addSubview:card];
-    field(card,NSMakeRect(13,11,174,19),title,13,NSFontWeightMedium).textColor=NSColor.secondaryLabelColor;
-    NSTextField *value=field(card,NSMakeRect(12,31,177,34),@"Нет данных",23,NSFontWeightSemibold);
+    field(card,NSMakeRect(13,11,156,19),title,13,NSFontWeightMedium).textColor=NSColor.secondaryLabelColor;
+    NSTextField *value=field(card,NSMakeRect(12,31,156,34),@"Нет данных",23,NSFontWeightSemibold);
     [value setAccessibilityLabel:title];
-    field(card,NSMakeRect(13,69,178,19),description,11,NSFontWeightRegular).textColor=NSColor.secondaryLabelColor;
+    field(card,NSMakeRect(13,69,156,19),description,11,NSFontWeightRegular).textColor=NSColor.secondaryLabelColor;
     return value;
 }
 
-@interface MemoryWindow : NSWindowController <NSWindowDelegate> {
+@interface MemoryPane : MemoryView {
     uint64_t total;
     NSTextField *level, *advice, *ram, *available, *compressed, *swap, *updated;
     NSImageView *dot;
     NSTimer *timer;
     NSDateFormatter *formatter;
-    BOOL opened;
 }
-- (void)present;
+- (void)syncVisibility;
 @end
 
-@implementation MemoryWindow
-- (instancetype)init {
-    NSWindow *w=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,448,430)
-        styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
-        backing:NSBackingStoreBuffered defer:NO];
-    self=[super initWithWindow:w];
+@implementation MemoryPane
+- (instancetype)initWithFrame:(NSRect)frame {
+    self=[super initWithFrame:frame];
     if (!self) return nil;
-    w.title=@"Оперативная память";
-    w.releasedWhenClosed=NO;
-    w.delegate=self;
-    [w center];
-    MemoryView *view=[[MemoryView alloc] initWithFrame:NSMakeRect(0,0,448,430)];
-    w.contentView=view;
-    field(view,NSMakeRect(21,17,280,19),@"Нагрузка на память",13,NSFontWeightMedium).textColor=NSColor.secondaryLabelColor;
+    NSView *view=self;
+    CGFloat gap = (frame.size.height-403)/4;
+    CGFloat top = 122+gap;
+    CGFloat bottom = top+106+gap;
+    field(view,NSMakeRect(21,12,280,19),@"Нагрузка на память",13,NSFontWeightMedium).textColor=NSColor.secondaryLabelColor;
     dot=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"circle.fill" accessibilityDescription:nil]];
-    dot.frame=NSMakeRect(20,46,19,19);
+    dot.frame=NSMakeRect(20,41,19,19);
     [view addSubview:dot];
-    level=field(view,NSMakeRect(45,37,373,36),@"Нет данных",26,NSFontWeightSemibold);
-    advice=field(view,NSMakeRect(21,79,406,42),@"",13,NSFontWeightRegular);
-    ram=metric(view,20,129,@"Всего ОЗУ",@"Физическая память");
-    available=metric(view,230,129,@"Свободно в ОЗУ",@"Без файлового кэша");
-    compressed=metric(view,20,239,@"Сжато в ОЗУ",@"Занято компрессором");
-    swap=metric(view,230,239,@"Подкачка",@"Использовано на диске");
-    updated=field(view,NSMakeRect(20,351,409,18),@"",11,NSFontWeightRegular);
+    level=field(view,NSMakeRect(45,32,341,36),@"Нет данных",26,NSFontWeightSemibold);
+    advice=field(view,NSMakeRect(21,72,362,49),@"",13,NSFontWeightRegular);
+    ram=metric(view,18,top,@"Всего ОЗУ",@"Физическая память");
+    available=metric(view,208,top,@"Свободно в ОЗУ",@"Без файлового кэша");
+    compressed=metric(view,18,bottom,@"Сжато в ОЗУ",@"Занято компрессором");
+    swap=metric(view,208,bottom,@"Подкачка",@"Использовано на диске");
+    updated=field(view,NSMakeRect(16,bottom+103+gap,372,18),@"",11,NSFontWeightRegular);
     updated.textColor=NSColor.secondaryLabelColor;
     updated.alignment=NSTextAlignmentCenter;
     formatter=[NSDateFormatter new];
@@ -91,28 +85,32 @@ static NSTextField *metric(NSView *view, CGFloat x, CGFloat y, NSString *title, 
     formatter.dateFormat=@"HH:mm:ss";
     NSButton *monitor=[NSButton buttonWithTitle:@"Открыть «Мониторинг системы»" target:self action:@selector(openActivity:)];
     monitor.controlSize=NSControlSizeLarge;
-    monitor.frame=NSMakeRect(14,377,420,40);
+    monitor.bezelColor=NSColor.controlAccentColor;
+    monitor.frame=NSMakeRect(12,frame.size.height-53,380,42);
     [view addSubview:monitor];
+    total=ram_total();
+    ram.stringValue=amount(total);
     return self;
 }
 - (void)openActivity:(id)sender {
     NSURL *url=[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.ActivityMonitor"];
     if (!url || ![NSWorkspace.sharedWorkspace openURL:url]) NSBeep();
 }
-- (void)present {
-    if (!opened) {
-        opened=YES;
-        total=ram_total();
-        ram.stringValue=amount(total);
-    }
-    [NSApp activateIgnoringOtherApps:YES];
-    if (self.window.miniaturized) [self.window deminiaturize:nil];
-    [self.window makeKeyAndOrderFront:nil];
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    [self stop];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidChangeOcclusionStateNotification object:nil];
+    [super viewWillMoveToWindow:window];
+}
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (!self.window) return;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(visibilityChanged:)
+        name:NSWindowDidChangeOcclusionStateNotification object:self.window];
     [self syncVisibility];
 }
+- (void)visibilityChanged:(NSNotification *)note { [self syncVisibility]; }
 - (BOOL)canPoll {
-    return opened && self.window.visible && !self.window.miniaturized &&
-        (self.window.occlusionState & NSWindowOcclusionStateVisible);
+    return self.window.visible && (self.window.occlusionState & NSWindowOcclusionStateVisible);
 }
 - (void)stop {
     [timer invalidate];
@@ -154,15 +152,7 @@ static NSTextField *metric(NSView *view, CGFloat x, CGFloat y, NSString *title, 
     }
     updated.stringValue=[NSString stringWithFormat:@"Обновлено в %@  ·  Интервал 5 секунд",[formatter stringFromDate:NSDate.date]];
 }
-- (void)windowDidChangeOcclusionState:(NSNotification *)n { [self syncVisibility]; }
-- (void)windowDidBecomeKey:(NSNotification *)n { [self syncVisibility]; }
-- (void)windowDidMiniaturize:(NSNotification *)n { [self stop]; }
-- (void)windowDidDeminiaturize:(NSNotification *)n { [self syncVisibility]; }
-- (void)windowWillClose:(NSNotification *)n { opened=NO; [self stop]; }
 @end
 
-void show_memory(void) {
-    static MemoryWindow *window;
-    if (!window) window=[MemoryWindow new];
-    [window present];
-}
+NSView *memory_pane(NSRect frame) { return [[MemoryPane alloc] initWithFrame:frame]; }
+void refresh_memory(NSView *pane) { [(MemoryPane *)pane syncVisibility]; }

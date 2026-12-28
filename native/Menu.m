@@ -3,7 +3,8 @@
 
 typedef void (*RowFn)(const char *,const char *,const char *,const char *,const char *,uint64_t,bool);
 extern void *scan_new(void);
-extern void show_memory(void);
+extern NSView *memory_pane(NSRect frame);
+extern void refresh_memory(NSView *pane);
 extern uint64_t scan_list(const void *, bool, RowFn);
 extern bool docker_unavailable(const void *);
 extern uint64_t scan_clean(const void *, bool, uint64_t, bool (*)(size_t), uint64_t *);
@@ -65,7 +66,9 @@ static NSImageView *icon(NSView *view, NSRect bounds, NSString *name, CGFloat si
 @interface Controller : NSObject <NSApplicationDelegate,NSPopoverDelegate> {
     NSStatusItem *status;
     NSPopover *popover;
-    Panel *view;
+    Panel *root, *view;
+    NSView *memory;
+    NSSegmentedControl *tabs;
     NSMutableArray<Item *> *items;
     NSScrollView *list;
     NSSegmentedControl *modes;
@@ -123,22 +126,26 @@ static bool progress(size_t index) {
     popover.contentViewController = [NSViewController new];
     CGFloat room = NSScreen.mainScreen.visibleFrame.size.height - 356;
     listH = MAX(3,MIN(6,floor(room / RowH))) * RowH;
-    view = [[Panel alloc] initWithFrame:NSMakeRect(0,0,W,296+listH)];
-    popover.contentViewController.view = view;
+    root = [[Panel alloc] initWithFrame:NSMakeRect(0,0,W,296+listH)];
+    view = [[Panel alloc] initWithFrame:root.bounds];
+    [root addSubview:view];
+    popover.contentViewController.view = root;
 
-    icon(view,NSMakeRect(17,14,24,22),@"trash",16,NSColor.controlAccentColor);
-    label(view,NSMakeRect(46,15,176,22),@"Trash Cache",15,NSFontWeightSemibold);
-    NSButton *memory = button(view,NSMakeRect(W-165,10,78,30),@" ОЗУ",self,@selector(openMemory:));
-    memory.image = symbol(@"memorychip",14);
-    memory.imagePosition = NSImageLeft;
-    memory.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
-    memory.contentTintColor = NSColor.controlAccentColor;
-    memory.toolTip = @"Оперативная память";
-    [memory setAccessibilityLabel:@"Оперативная память"];
-    refresh = button(view,NSMakeRect(W-80,10,30,30),@"",self,@selector(rescan:));
+    icon(root,NSMakeRect(17,14,24,22),@"trash",16,NSColor.controlAccentColor);
+    label(root,NSMakeRect(46,15,114,22),@"Trash Cache",15,NSFontWeightSemibold);
+    tabs = [NSSegmentedControl segmentedControlWithLabels:@[@"Диск",@"ОЗУ"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeTab:)];
+    tabs.frame = NSMakeRect(165,10,148,30);
+    tabs.segmentStyle = NSSegmentStyleRounded;
+    tabs.selectedSegment = 0;
+    [tabs setWidth:0 forSegment:0];
+    [tabs setWidth:0 forSegment:1];
+    [tabs setAccessibilityLabel:@"Раздел"];
+    [root addSubview:tabs];
+    refresh = button(root,NSMakeRect(W-80,10,30,30),@"",self,@selector(rescan:));
     refresh.image = symbol(@"arrow.clockwise",14);
     refresh.toolTip = @"Проверить заново";
-    quit = button(view,NSMakeRect(W-46,10,30,30),@"",self,@selector(quit:));
+    quit = button(root,NSMakeRect(W-46,10,30,30),@"",self,@selector(quit:));
     quit.image = symbol(@"power",14);
     quit.toolTip = @"Завершить Trash Cache";
 
@@ -212,9 +219,17 @@ static bool progress(size_t index) {
     if (!popover.shown) [self toggle:nil];
     return YES;
 }
-- (void)openMemory:(id)sender {
-    [popover performClose:nil];
-    show_memory();
+- (void)changeTab:(id)sender {
+    BOOL ram = tabs.selectedSegment == 1;
+    view.hidden = ram;
+    refresh.enabled = ram || !busy;
+    refresh.toolTip = ram ? @"Обновить показатели памяти" : @"Проверить заново";
+    if (ram) {
+        if (!memory) memory = memory_pane(NSMakeRect(0,49,W,root.bounds.size.height-49));
+        if (!memory.superview) [root addSubview:memory];
+    } else {
+        [memory removeFromSuperview];
+    }
 }
 - (void)quit:(id)sender { if (!busy) [NSApp terminate:nil]; }
 - (void)toggle:(id)sender {
@@ -234,6 +249,9 @@ static bool progress(size_t index) {
     list.documentView = nil;
 }
 - (void)popoverDidClose:(NSNotification *)note {
+    tabs.selectedSegment = 0;
+    [self changeTab:nil];
+    memory = nil;
     modes.selectedSegment = 0;
     if (!busy) [self discard];
 }
@@ -241,12 +259,14 @@ static bool progress(size_t index) {
     modes.hidden = explanation.hidden = caption.hidden = total.hidden = section.hidden = all.hidden = list.hidden = hint.hidden = !showList;
     message.hidden = submessage.hidden = showList;
     primary.hidden = busy;
-    refresh.enabled = quit.enabled = !busy;
+    refresh.enabled = view.hidden || !busy;
+    quit.enabled = !busy;
     if (busy) [spinner startAnimation:nil]; else [spinner stopAnimation:nil];
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfFileSystemForPath:NSHomeDirectory() error:nil];
     freeSpace.stringValue = attrs ? [@"Свободно " stringByAppendingString:sizeText([attrs[NSFileSystemFreeSize] unsignedLongLongValue])] : @"";
 }
 - (void)rescan:(id)sender {
+    if (view.hidden) { refresh_memory(memory); return; }
     if (busy) return;
     [self discard];
     if (finished) modes.selectedSegment = 0;
@@ -333,6 +353,16 @@ static bool progress(size_t index) {
         [self preview:@"list"];
         [self toggleAll:nil];
         NSCAssert(!self->primary.enabled,@"select none");
+        void *scan = self->snapshot;
+        self->tabs.selectedSegment = 1;
+        [self changeTab:nil];
+        [self rescan:nil];
+        NSCAssert(self->view.hidden && self->memory.window == self->root.window,@"same popover");
+        [self preview:@"ram"];
+        self->tabs.selectedSegment = 0;
+        [self changeTab:nil];
+        NSCAssert(!self->view.hidden && !self->memory.superview,@"memory detached");
+        NSCAssert(self->snapshot == scan && !self->busy && !self->primary.enabled,@"disk selection retained");
         [self toggleAll:nil];
         NSCAssert([self->total.stringValue isEqual:safe],@"select all safe");
         for (Item *item in self->items) if (item.releaseGroup) {
@@ -362,9 +392,9 @@ static bool progress(size_t index) {
     });
 }
 - (void)preview:(NSString *)name {
-    [view displayIfNeeded];
-    NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
-    [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
+    [root displayIfNeeded];
+    NSBitmapImageRep *image = [root bitmapImageRepForCachingDisplayInRect:root.bounds];
+    [root cacheDisplayInRect:root.bounds toBitmapImageRep:image];
     [[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
         writeToFile:[NSString stringWithFormat:@"target/%@.png",name] atomically:YES];
 }
@@ -417,7 +447,7 @@ static bool progress(size_t index) {
     primary.bezelColor = NSColor.systemRedColor;
 }
 - (void)action:(id)sender {
-    if (busy || (!finished && !snapshot)) return;
+    if (view.hidden || busy || (!finished && !snapshot)) return;
     if (finished) { [self rescan:nil]; return; }
     uint64_t mask=0;
     Item *release=nil;
