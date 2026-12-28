@@ -84,7 +84,6 @@ static void appendUsage(void *context,const char *title,const char *note,const c
     NSSegmentedControl *tabs;
     NSMutableArray<Item *> *items;
     NSScrollView *list, *usageList;
-    NSButton *usageButton;
     NSTextField *usageTitle, *usageHint;
     BOOL showingUsage, measuring, usageReady;
     NSUInteger generation;
@@ -171,14 +170,16 @@ static bool progress(size_t index) {
     quit.image = symbol(@"power",14);
     quit.toolTip = @"Завершить Trash Cache";
 
-    modes = [NSSegmentedControl segmentedControlWithLabels:@[@"Безопасный",@"Агрессивный"]
+    modes = [NSSegmentedControl segmentedControlWithLabels:@[@"Безопасный",@"Агрессивный",@"Потенциальный"]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeMode:)];
     modes.frame = NSMakeRect(15,49,W-30,30);
     modes.segmentStyle = NSSegmentStyleRounded;
     modes.selectedSegment = 0;
     [modes setWidth:0 forSegment:0];
     [modes setWidth:0 forSegment:1];
-    [modes setAccessibilityLabel:@"Режим очистки"];
+    [modes setWidth:0 forSegment:2];
+    [modes setToolTip:@"Занятое место · только просмотр" forSegment:2];
+    [modes setAccessibilityLabel:@"Режим работы с диском"];
     [view addSubview:modes];
     explanation = label(view,NSMakeRect(12,85,W-24,18),@"",12,NSFontWeightRegular);
     explanation.alignment = NSTextAlignmentCenter;
@@ -188,12 +189,10 @@ static bool progress(size_t index) {
     freeSpace = label(view,NSMakeRect(200,141,184,20),@"",12,NSFontWeightRegular);
     freeSpace.alignment = NSTextAlignmentRight;
     freeSpace.textColor = NSColor.secondaryLabelColor;
-    usageButton = button(view,NSMakeRect(196,104,189,27),@"Что занимает место  ›",self,@selector(toggleUsage:));
-    usageButton.alignment = NSTextAlignmentRight;
-    usageButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-    usageButton.contentTintColor = NSColor.controlAccentColor;
-    usageTitle = label(view,NSMakeRect(19,109,185,22),@"Занято на диске",15,NSFontWeightSemibold);
-    usageList = [[NSScrollView alloc] initWithFrame:NSMakeRect(14,145,W-28,listH+83)];
+    usageTitle = label(view,NSMakeRect(12,85,W-24,18),@"Занято на диске · только просмотр",12,NSFontWeightRegular);
+    usageTitle.alignment = NSTextAlignmentCenter;
+    usageTitle.textColor = NSColor.secondaryLabelColor;
+    usageList = [[NSScrollView alloc] initWithFrame:NSMakeRect(14,113,W-28,listH+115)];
     usageList.hasVerticalScroller = YES;
     usageList.scrollerStyle = NSScrollerStyleOverlay;
     usageList.backgroundColor = NSColor.controlBackgroundColor;
@@ -264,17 +263,11 @@ static bool progress(size_t index) {
     measuring = usageReady = NO;
     usageList.documentView = nil;
 }
-- (void)toggleUsage:(id)sender {
-    if (confirming || busy || !snapshot) return;
-    showingUsage = !showingUsage;
-    [self mode:YES];
-    if (showingUsage) [self measureUsage];
-}
 - (void)measureUsage {
     if (measuring || usageReady) return;
     measuring = YES;
     NSUInteger request = generation;
-    usageHint.stringValue = @"Считаю объёмы папок и Docker… Можно вернуться к очистке.";
+    usageHint.stringValue = @"Подсчитываю объёмы папок и Docker… Можно сменить режим.";
     Panel *placeholder = [[Panel alloc] initWithFrame:usageList.contentView.bounds];
     NSTextField *loading = label(placeholder,NSMakeRect(0,NSMidY(placeholder.bounds)-12,placeholder.bounds.size.width,24),@"Проверяю диск…",15,NSFontWeightMedium);
     loading.alignment = NSTextAlignmentCenter;
@@ -323,13 +316,23 @@ static bool progress(size_t index) {
     [doc scrollPoint:pos];
     if (measuring) return;
     usageHint.stringValue = !rows.count ? @"Нет доступных данных" :
-        [@"Только просмотр. Объёмы Docker могут пересекаться.\n" stringByAppendingString:
+        [@"Объёмы Docker могут пересекаться.\n" stringByAppendingString:
             partial ? @"Часть данных недоступна." : @"Наведите на папку, чтобы увидеть путь."];
 #ifdef DEBUG
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--usage-preview"]) {
         [self preview:@"usage"];
-        [self toggleUsage:nil];
-        NSCAssert(!list.hidden && !primary.hidden,@"back to cleanup");
+        modes.selectedSegment = 0;
+        [self changeMode:modes];
+        NSCAssert(!list.hidden && !primary.hidden && !primary.enabled,@"safe choices retained");
+        modes.selectedSegment = 1;
+        [self changeMode:modes];
+        [self toggleAll:nil];
+        modes.selectedSegment = 2;
+        [self changeMode:modes];
+        NSCAssert(primary.hidden && !modes.hidden,@"usage is read-only");
+        modes.selectedSegment = 1;
+        [self changeMode:modes];
+        NSCAssert(aggressive && !primary.hidden && !primary.enabled,@"aggressive choices retained");
         [NSApp terminate:nil];
     }
 #endif
@@ -373,23 +376,13 @@ static bool progress(size_t index) {
     if (!busy) [self discard];
 }
 - (void)mode:(BOOL)showList {
-    modes.hidden = explanation.hidden = caption.hidden = total.hidden = section.hidden = all.hidden = list.hidden = hint.hidden = !showList;
+    modes.hidden = !showList;
+    explanation.hidden = caption.hidden = total.hidden = section.hidden = all.hidden =
+        list.hidden = hint.hidden = !showList || showingUsage;
     message.hidden = submessage.hidden = showList;
-    usageButton.hidden = !showList;
     usageTitle.hidden = usageList.hidden = usageHint.hidden = !showList || !showingUsage;
-    usageButton.title = showingUsage ? @"‹  К очистке" : @"Что занимает место  ›";
     primary.hidden = busy || (showList && showingUsage);
     freeSpace.hidden = showList && showingUsage;
-    if (showList && showingUsage) {
-        caption.hidden = total.hidden = section.hidden = all.hidden = list.hidden = hint.hidden = YES;
-        modes.hidden = YES;
-        explanation.hidden = YES;
-        usageTitle.frame = NSMakeRect(19,57,185,22);
-        usageButton.frame = NSMakeRect(196,51,189,27);
-        usageList.frame = NSMakeRect(14,89,W-28,listH+139);
-    } else {
-        usageButton.frame = NSMakeRect(196,104,189,27);
-    }
     refresh.enabled = !busy;
     quit.enabled = !busy;
     if (busy) [spinner startAnimation:nil]; else [spinner stopAnimation:nil];
@@ -428,7 +421,6 @@ static bool progress(size_t index) {
             self->dockerOffline = docker_unavailable(result);
             [self changeMode:nil];
             self->unchecked = nil;
-            if (self->showingUsage) [self measureUsage];
 #ifdef DEBUG
             if ([NSProcessInfo.processInfo.arguments containsObject:@"--preview"]) [self testModes];
 #endif
@@ -437,13 +429,23 @@ static bool progress(size_t index) {
 }
 - (void)changeMode:(id)sender {
     if (!snapshot || busy || confirming) return;
-    aggressive = modes.selectedSegment == 1;
+    BOOL wasUsage = showingUsage;
+    showingUsage = modes.selectedSegment == 2;
+    // The third segment has no cleanup mask. Keep the previous list intact,
+    // rebuilding it only for a new scan or a different cleanup mode.
+    if (sender && (showingUsage || (wasUsage && aggressive == (modes.selectedSegment == 1)))) {
+        [self mode:YES];
+        if (showingUsage) [self measureUsage];
+        return;
+    }
+    if (!showingUsage) aggressive = modes.selectedSegment == 1;
     [items removeAllObjects];
     warnings = scan_list(snapshot,aggressive,appendRow);
     explanation.stringValue = aggressive ? @"Могут потребоваться сеть и повторная загрузка пакетов" :
         @"Скачанные пакеты и образы Docker сохранятся";
     explanation.textColor = aggressive ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
     [self render:YES];
+    if (showingUsage) [self measureUsage];
 }
 - (void)render:(BOOL)reset {
     [self mode:YES];
@@ -546,8 +548,10 @@ static bool progress(size_t index) {
         [self changeMode:nil];
         NSCAssert(!self->aggressive && [self->total.stringValue isEqual:safe],@"safe total restored");
         if ([NSProcessInfo.processInfo.arguments containsObject:@"--usage-preview"]) {
-            [self toggleUsage:nil];
-            NSCAssert(self->primary.hidden && self->list.hidden,@"read-only view");
+            [self toggleAll:nil];
+            self->modes.selectedSegment = 2;
+            [self changeMode:self->modes];
+            NSCAssert(self->primary.hidden && self->list.hidden && !self->modes.hidden && !self->usageList.hidden,@"read-only third segment");
         } else [NSApp terminate:nil];
     });
 }
@@ -587,7 +591,6 @@ static bool progress(size_t index) {
 }
 - (void)confirm:(Item *)item {
     confirming = YES;
-    usageButton.hidden = YES;
     modes.enabled = NO;
     NSArray *paths = [item.paths componentsSeparatedByString:@"\n"];
     section.stringValue = [NSString stringWithFormat:@"Старые релизы (%lu)",paths.count];
