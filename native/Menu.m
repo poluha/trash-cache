@@ -87,7 +87,8 @@ static void appendUsage(void *context,const char *title,const char *note,const c
     NSScrollView *list, *usageList;
     NSTextField *usageTitle, *usageHint, *usageStage, *usageCount;
     NSProgressIndicator *usageSpinner;
-    BOOL showingUsage, measuring, usageReady;
+    BOOL showingUsage, measuring, resumeUsage;
+    NSDate *usageDate; // Only the read-only report survives closing the popover.
     NSUInteger generation;
     NSSet<NSString *> *unchecked;
     NSSegmentedControl *modes;
@@ -278,7 +279,7 @@ static bool progress(size_t index) {
     return YES;
 }
 - (void)updateUsageStatus {
-    BOOL active = measuring && !usageList.hidden && !view.hidden;
+    BOOL active = measuring && showingUsage && !usageList.hidden && !view.hidden;
     usageTitle.hidden = usageList.hidden || measuring;
     usageStage.hidden = usageCount.hidden = !active;
     if (active) [usageSpinner startAnimation:nil];
@@ -295,14 +296,22 @@ static bool progress(size_t index) {
     }
 #endif
 }
+- (BOOL)recentUsage {
+    if (!usageDate) return NO;
+    NSTimeInterval age = -usageDate.timeIntervalSinceNow;
+    return age >= 0 && age < 10 * 60;
+}
 - (void)clearUsage {
     usage_cancel(++generation);
-    measuring = usageReady = NO;
+    measuring = resumeUsage = NO;
+    usageDate = nil;
+    usageTitle.stringValue = @"Занято на диске · только просмотр";
     [self updateUsageStatus];
     usageList.documentView = nil;
 }
 - (void)measureUsage {
-    if (measuring || usageReady) return;
+    if (measuring || [self recentUsage]) return;
+    if (usageDate) [self clearUsage];
     measuring = YES;
     usageStage.stringValue = @"Сканирование…";
     usageCount.stringValue = @"";
@@ -329,7 +338,14 @@ static bool progress(size_t index) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (request != self->generation) return;
             self->measuring = NO;
-            self->usageReady = YES;
+            if (rows.count) {
+                self->usageDate = NSDate.date;
+                NSDateFormatter *time = [NSDateFormatter new];
+                time.locale = [NSLocale localeWithLocaleIdentifier:@"ru_RU"];
+                time.dateFormat = @"HH:mm:ss";
+                self->usageTitle.stringValue = [NSString stringWithFormat:@"Обновлено в %@  ·  Только просмотр",
+                    [time stringFromDate:self->usageDate]];
+            }
             [self updateUsageStatus];
             [self showUsage:rows partial:partial];
         });
@@ -376,7 +392,9 @@ static bool progress(size_t index) {
         modes.selectedSegment = 1;
         [self changeMode:modes];
         NSCAssert(aggressive && !primary.hidden && !primary.enabled,@"aggressive choices retained");
-        [NSApp terminate:nil];
+        modes.selectedSegment = 2;
+        [self changeMode:modes];
+        [self testUsageCache];
     }
 #endif
 }
@@ -396,9 +414,17 @@ static bool progress(size_t index) {
 - (void)toggle:(id)sender {
     if (popover.shown) { [popover performClose:nil]; return; }
     if (!busy && !pendingResult) {
-        modes.selectedSegment = 0;
-        [self rescan:nil];
+        if (resumeUsage && (measuring || [self recentUsage])) {
+            // No deletion snapshot is retained. Load it only on a cleanup tab.
+            showingUsage = YES;
+            modes.selectedSegment = 2;
+            [self mode:YES];
+        } else {
+            modes.selectedSegment = 0;
+            [self rescan:nil];
+        }
     }
+    resumeUsage = NO;
     pendingResult = NO;
     [NSApp activateIgnoringOtherApps:YES];
     [popover showRelativeToRect:status.button.bounds ofView:status.button preferredEdge:NSRectEdgeMinY];
@@ -410,12 +436,12 @@ static bool progress(size_t index) {
     list.documentView = nil;
 }
 - (void)popoverDidClose:(NSNotification *)note {
+    resumeUsage = showingUsage && tabs.selectedSegment == 0;
+    showingUsage = NO;
     tabs.selectedSegment = 0;
     [self changeTab:nil];
     memory = nil;
-    showingUsage = NO;
     unchecked = nil;
-    [self clearUsage];
     modes.selectedSegment = 0;
     if (!busy) [self discard];
 }
@@ -447,7 +473,7 @@ static bool progress(size_t index) {
         }
         unchecked = names;
     }
-    [self clearUsage];
+    if (sender) [self clearUsage];
     [self discard];
     if (finished) modes.selectedSegment = 0;
     busy = YES; confirming = finished = NO;
@@ -473,7 +499,14 @@ static bool progress(size_t index) {
     });
 }
 - (void)changeMode:(id)sender {
-    if (!snapshot || busy || confirming) return;
+    if (busy || confirming) return;
+    if (!snapshot) {
+        if (showingUsage && modes.selectedSegment != 2) {
+            showingUsage = NO;
+            [self rescan:nil];
+        }
+        return;
+    }
     BOOL wasUsage = showingUsage;
     showingUsage = modes.selectedSegment == 2;
     // The third segment has no cleanup mask. Keep the previous list intact,
@@ -537,6 +570,26 @@ static bool progress(size_t index) {
     [self changed:nil];
 }
 #ifdef DEBUG
+- (void)testUsageCache {
+    NSView *report = usageList.documentView;
+    NSUInteger request = generation;
+    NSCAssert([self recentUsage], @"finished report cached");
+    [popover performClose:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSCAssert(!self->snapshot && !self->popover.shown, @"cleanup snapshot discarded");
+        [self toggle:nil];
+        NSCAssert(self->popover.shown && self->showingUsage && self->modes.selectedSegment == 2, @"reopen report");
+        NSCAssert(!self->busy && !self->measuring && self->generation == request && self->usageList.documentView == report, @"report reused without scan");
+        NSCAssert(self->primary.hidden && !self->snapshot, @"no cleanup from cached data");
+        [self preview:@"cached"];
+        self->usageDate = [NSDate dateWithTimeIntervalSinceNow:-601];
+        NSCAssert(![self recentUsage], @"old report expired");
+        self->usageDate = NSDate.date;
+        [self rescan:self->refresh];
+        NSCAssert(self->busy && !self->usageDate && self->generation != request, @"manual refresh invalidates report");
+        [NSApp terminate:nil];
+    });
+}
 - (void)testModes {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
         NSCAssert(!self->aggressive,@"starts in safe mode");
