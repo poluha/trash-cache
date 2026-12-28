@@ -1,5 +1,5 @@
-//! Only the integrated builder on the local Docker Desktop socket.
-//! No container, image, volume or filesystem cleanup commands.
+//! Only Docker Desktop's local socket. Containers and volumes are never removed.
+mod images;
 use super::{Group, Mode, Report};
 use std::{
     collections::HashMap,
@@ -12,7 +12,7 @@ pub(crate) const CLI: &str = "/Applications/Docker.app/Contents/Resources/bin/do
 const FORMAT: &str = "{{.ID}}|{{.Type}}|{{.Reclaimable}}|{{.Shared}}|{{.Size}}|{{.UsageCount}}";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
+pub(super) struct Entry {
     id: String,
     kind: String,
     bytes: u64,
@@ -54,12 +54,12 @@ fn parse(line: &str) -> Option<Entry> {
     })
 }
 
-pub struct Batch {
-    home: PathBuf,
-    records: Vec<Entry>,
+pub enum Batch {
+    Images(images::Images),
+    Cache { home: PathBuf, records: Vec<Entry> },
 }
 
-fn command(home: &Path, op: &str) -> Command {
+fn client(home: &Path) -> Command {
     #[cfg(not(test))]
     let mut cmd = Command::new(CLI);
     // Tests have no route to a real Docker daemon.
@@ -72,8 +72,13 @@ fn command(home: &Path, op: &str) -> Command {
             "DOCKER_HOST",
             format!("unix://{}", home.join(".docker/run/docker.sock").display()),
         )
-        .stdin(Stdio::null())
-        .args(["buildx", op, "--builder", "default", "--timeout", "4s"]);
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn command(home: &Path, op: &str) -> Command {
+    let mut cmd = client(home);
+    cmd.args(["buildx", op, "--builder", "default", "--timeout", "4s"]);
     cmd
 }
 
@@ -106,11 +111,12 @@ pub fn scan(home: &Path, groups: &mut Vec<Group>) -> bool {
     {
         return true;
     }
+    let images_missing = images::scan(home, groups).is_none();
     let Some(entries) = read(home, &[]) else {
         return true;
     };
     add_groups(home, groups, entries.into_values().collect());
-    false
+    images_missing
 }
 
 fn add_groups(home: &Path, groups: &mut Vec<Group>, entries: Vec<Entry>) {
@@ -124,9 +130,9 @@ fn add_groups(home: &Path, groups: &mut Vec<Group>, entries: Vec<Entry>) {
             local,
         ),
         (
-            Mode::Aggressive,
+            Mode::Safe,
             "Docker · кэш сборок",
-            "Слои BuildKit и кэш команд, возможны загрузки",
+            "Слои и кэш команд · возможны загрузки",
             extra,
         ),
     ] {
@@ -144,7 +150,7 @@ fn add_groups(home: &Path, groups: &mut Vec<Group>, entries: Vec<Entry>) {
             bytes: records.iter().map(|r| r.bytes).sum(),
             exports: vec![],
             incremental: false,
-            docker: Some(Batch {
+            docker: Some(Batch::Cache {
                 home: home.to_owned(),
                 records,
             }),
@@ -169,14 +175,15 @@ fn filters(kind: &str, records: &[&Entry]) -> Vec<String> {
 }
 
 impl Batch {
-    pub fn clean(&self, mode: Mode, report: &mut Report) {
+    pub fn clean(&self, report: &mut Report) {
+        let (home, records) = match self {
+            Batch::Images(images) => return images.clean(report),
+            Batch::Cache { home, records } => (home, records),
+        };
         for kind in ["source.local", "regular", "exec.cachemount"] {
-            if mode == Mode::Safe && kind != "source.local" {
-                continue;
-            }
-            let matching: Vec<_> = self.records.iter().filter(|r| r.kind == kind).collect();
+            let matching: Vec<_> = records.iter().filter(|r| r.kind == kind).collect();
             for batch in matching.chunks(64) {
-                let Some(now) = read(&self.home, &filters(kind, batch)) else {
+                let Some(now) = read(home, &filters(kind, batch)) else {
                     report.skipped += batch.len() as u64;
                     continue;
                 };
@@ -196,15 +203,12 @@ impl Batch {
                     report.skipped += selected.len() as u64;
                     continue;
                 }
-                let pruned = command(&self.home, "prune")
-                    .arg("--force")
-                    .args(&args)
-                    .output();
+                let pruned = command(home, "prune").arg("--force").args(&args).output();
                 if !pruned.is_ok_and(|out| out.status.success()) {
                     report.skipped += selected.len() as u64;
                     continue;
                 }
-                let Some(left) = read(&self.home, &args) else {
+                let Some(left) = read(home, &args) else {
                     report.skipped += selected.len() as u64;
                     continue;
                 };
@@ -247,7 +251,7 @@ esac
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let row = "abc0123456789|source.local|true|false|1MB|3";
-        let batch = Batch {
+        let batch = Batch::Cache {
             home: home.clone(),
             records: vec![
                 parse(row).unwrap(),
@@ -261,17 +265,36 @@ esac
         ] {
             fs::write(home.join("records"), data).unwrap();
             let mut report = Report::default();
-            batch.clean(Mode::Safe, &mut report);
+            batch.clean(&mut report);
             assert_eq!(report.bytes, 0);
             assert!(!home.join("pruned").exists());
         }
         fs::write(home.join("records"), row).unwrap();
         let mut report = Report::default();
-        batch.clean(Mode::Safe, &mut report);
+        batch.clean(&mut report);
         assert_eq!(report.bytes, 1_000_000);
         assert_eq!(
             fs::read_to_string(home.join("pruned")).unwrap(),
             "buildx prune --builder default --timeout 4s --force --filter type=source.local --filter id~=^(abc0123456789)$\n"
+        );
+        // A safe-mode build-cache selection must reach the exact-ID prune too.
+        fs::remove_file(home.join("pruned")).unwrap();
+        fs::write(
+            home.join("records"),
+            "def0123456789|regular|true|false|1GB|1",
+        )
+        .unwrap();
+        let mut snapshot = crate::Scan::default();
+        add_groups(
+            &home,
+            &mut snapshot.groups,
+            vec![parse("def0123456789|regular|true|false|1GB|1").unwrap()],
+        );
+        assert_eq!(snapshot.clean(Mode::Safe, 1, |_| true).bytes, 1_000_000_000);
+        assert!(
+            fs::read_to_string(home.join("pruned"))
+                .unwrap()
+                .contains("--filter type=regular --filter id~=^(def0123456789)$")
         );
         fs::remove_dir_all(home).unwrap();
     }
@@ -308,7 +331,7 @@ esac
         );
         assert_eq!(
             scan.groups_for(Mode::Safe).map(|g| g.bytes).sum::<u64>(),
-            13_500_000
+            1_513_970_000
         );
         assert_eq!(
             scan.groups_for(Mode::Aggressive)

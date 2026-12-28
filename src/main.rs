@@ -412,7 +412,7 @@ impl Scan {
                     continue;
                 }
                 if let Some(batch) = &g.docker {
-                    batch.clean(mode, &mut report);
+                    batch.clean(&mut report);
                 } else if !g.exports.is_empty() {
                     for export in &g.exports {
                         export.clean(&mut report);
@@ -502,6 +502,7 @@ type Row = extern "C" fn(
     *const c_char,
     u64,
     bool,
+    bool,
 );
 
 #[unsafe(no_mangle)]
@@ -525,9 +526,17 @@ unsafe extern "C" fn scan_list(scan: *const Scan, aggressive: bool, row: Row) ->
             .chain(g.exports.iter().map(|e| e.dir.to_string_lossy()))
             .collect::<Vec<_>>()
             .join("\n");
-        if g.docker.is_some() {
-            paths = "Docker Desktop · BuildKit\nОбразы, контейнеры и тома сохранятся".to_string();
-        }
+        let images = match &g.docker {
+            Some(docker::Batch::Images(images)) => {
+                paths = images.preview();
+                true
+            }
+            Some(docker::Batch::Cache { .. }) => {
+                paths = "Docker Desktop · BuildKit\nКонтейнеры и тома сохранятся".to_string();
+                false
+            }
+            None => false,
+        };
         let [title, detail, symbol, guard, paths] =
             [g.title, g.detail, g.symbol, g.guard, &paths].map(|s| CString::new(s).unwrap());
         row(
@@ -538,6 +547,7 @@ unsafe extern "C" fn scan_list(scan: *const Scan, aggressive: bool, row: Row) ->
             paths.as_ptr(),
             g.bytes,
             g.releases,
+            images,
         );
     }
     scan.warnings

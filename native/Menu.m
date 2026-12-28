@@ -1,7 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
-typedef void (*RowFn)(const char *,const char *,const char *,const char *,const char *,uint64_t,bool);
+typedef void (*RowFn)(const char *,const char *,const char *,const char *,const char *,uint64_t,bool,bool);
 extern void *scan_new(void);
 extern NSView *memory_pane(NSRect frame);
 extern void refresh_memory(NSView *pane);
@@ -58,7 +58,7 @@ static NSImageView *icon(NSView *view, NSRect bounds, NSString *name, CGFloat si
 @interface Item : NSObject
 @property(copy) NSString *title, *detail, *symbol, *guard, *paths;
 @property uint64_t bytes;
-@property BOOL releaseGroup;
+@property BOOL releaseGroup, imageGroup;
 @property(strong) NSButton *check;
 @end
 @implementation Item
@@ -118,7 +118,7 @@ static void usageProgress(size_t request,const char *name,size_t step,size_t cou
     });
 }
 static void appendRow(const char *title,const char *detail,const char *image,const char *guard,
-                      const char *paths,uint64_t bytes,bool releases) {
+                      const char *paths,uint64_t bytes,bool releases,bool images) {
     Item *item = [Item new];
     item.title = @(title);
     item.detail = @(detail);
@@ -127,6 +127,7 @@ static void appendRow(const char *title,const char *detail,const char *image,con
     item.paths = @(paths);
     item.bytes = bytes;
     item.releaseGroup = releases;
+    item.imageGroup = images;
     [controller append:item];
 }
 static bool progress(size_t index) {
@@ -520,7 +521,7 @@ static bool progress(size_t index) {
     [items removeAllObjects];
     warnings = scan_list(snapshot,aggressive,appendRow);
     explanation.stringValue = aggressive ? @"Могут потребоваться сеть и повторная загрузка пакетов" :
-        @"Скачанные пакеты и образы Docker сохранятся";
+        @"Docker может повторно загрузить образы и пакеты";
     explanation.textColor = aggressive ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
     [self render:YES];
     if (showingUsage) [self measureUsage];
@@ -549,7 +550,7 @@ static bool progress(size_t index) {
         item.check = box;
         [doc addSubview:box];
         NSColor *tint = locked ? NSColor.tertiaryLabelColor :
-            (item.releaseGroup ? NSColor.systemOrangeColor : NSColor.controlAccentColor);
+            ((item.releaseGroup || item.imageGroup) ? NSColor.systemOrangeColor : NSColor.controlAccentColor);
         icon(doc,NSMakeRect(38,y+13,26,26),item.symbol,17,tint);
         NSTextField *name = label(doc,NSMakeRect(71,y+7,w-155,19),item.title,13,NSFontWeightSemibold);
         NSString *detail = locked ? ([item.guard isEqual:@"com.apple.dt.Xcode"] ? @"Закройте Xcode и обновите список" : @"Закройте приложение и обновите список") : item.detail;
@@ -631,6 +632,16 @@ static bool progress(size_t index) {
             NSCAssert(!self->confirming && self->modes.enabled, @"back to safe mode");
             break;
         }
+        for (Item *image in self->items) if (image.imageGroup) {
+            NSCAssert(image.check.state == NSControlStateValueOn, @"unused images selected in safe mode");
+            for (Item *item in self->items) item.check.state = item == image;
+            [self changed:nil];
+            [self action:nil];
+            NSCAssert(self->confirming && [self->section.stringValue hasPrefix:@"Образы Docker"],@"image-only confirmation");
+            [self preview:@"images"];
+            [self toggleAll:nil];
+            break;
+        }
         self->modes.selectedSegment=1;
         [self changeMode:nil];
         [self preview:@"aggressive"];
@@ -675,7 +686,7 @@ static bool progress(size_t index) {
     primary.title = @"Очистить";
     primary.enabled = selected>0;
     primary.bezelColor = aggressive ? NSColor.systemOrangeColor : NSColor.controlAccentColor;
-    NSString *statusLine = dockerOffline ? @"Docker недоступен. Запустите его и обновите список." :
+    NSString *statusLine = dockerOffline ? @"Часть данных Docker недоступна. Обновите список." :
         @"Перед очисткой остановите сборки.";
     if (warnings) statusLine = [NSString stringWithFormat:@"Пропущено при проверке: %llu. Остановите сборки.",warnings];
     hint.stringValue = [statusLine stringByAppendingString:@"\nФайлы удаляются без Корзины."];
@@ -687,24 +698,33 @@ static bool progress(size_t index) {
     for (Item *item in items) item.check.state = select && item.check.enabled;
     [self changed:nil];
 }
-- (void)confirm:(Item *)item {
+- (void)confirmReleases:(Item *)release images:(Item *)images {
     confirming = YES;
     modes.enabled = NO;
-    NSArray *paths = [item.paths componentsSeparatedByString:@"\n"];
-    section.stringValue = [NSString stringWithFormat:@"Старые релизы (%lu)",paths.count];
+    NSArray *folders = [release.paths componentsSeparatedByString:@"\n"];
+    NSArray *records = [images.paths componentsSeparatedByString:@"\n"];
+    section.stringValue = release && images ?
+        [NSString stringWithFormat:@"Релизы (%lu) и образы (%lu)",folders.count,records.count] :
+        images ? [NSString stringWithFormat:@"Образы Docker (%lu)",records.count] :
+                 [NSString stringWithFormat:@"Старые релизы (%lu)",folders.count];
     all.title = @"Назад";
     CGFloat width = list.contentSize.width;
-    Panel *doc = [[Panel alloc] initWithFrame:NSMakeRect(0,0,width,MAX(listH,12+paths.count*26))];
+    Panel *doc = [[Panel alloc] initWithFrame:NSMakeRect(0,0,width,MAX(listH,12+(folders.count+records.count)*26))];
     CGFloat y=6;
-    for (NSString *path in paths) {
-        icon(doc,NSMakeRect(12,y+3,22,18),@"folder.fill",14,NSColor.systemOrangeColor);
-        NSTextField *f = label(doc,NSMakeRect(43,y+4,width-55,20),path.lastPathComponent,13,NSFontWeightRegular);
-        f.toolTip = path;
-        y+=26;
+    for (NSArray *lines in @[folders ?: @[], records ?: @[]]) {
+        BOOL isImage = lines == records;
+        for (NSString *line in lines) {
+            icon(doc,NSMakeRect(12,y+3,22,18),isImage ? @"shippingbox.fill" : @"folder.fill",14,NSColor.systemOrangeColor);
+            NSTextField *f = label(doc,NSMakeRect(43,y+4,width-55,20),isImage ? line : line.lastPathComponent,12,NSFontWeightRegular);
+            f.toolTip = line;
+            y+=26;
+        }
     }
     list.documentView = doc;
     [doc scrollPoint:NSZeroPoint];
-    hint.stringValue = @"Будут удалены перечисленные папки релизов\nи остальные отмеченные файлы без Корзины.";
+    hint.stringValue = images ?
+        @"Будет удалено всё отмеченное. Образы без тега могут\nостаться без копии. Может потребоваться пересборка." :
+        @"Будут удалены перечисленные папки релизов\nи остальные отмеченные файлы без Корзины.";
     primary.title = @"Подтвердить удаление";
     primary.bezelColor = NSColor.systemRedColor;
 }
@@ -712,7 +732,7 @@ static bool progress(size_t index) {
     if (view.hidden || showingUsage || busy || (!finished && !snapshot)) return;
     if (finished) { [self rescan:nil]; return; }
     uint64_t mask=0;
-    Item *release=nil;
+    Item *release=nil, *images=nil;
     NSUInteger i=0;
     for (Item *item in items) {
         if (item.check.state) {
@@ -722,11 +742,12 @@ static bool progress(size_t index) {
                 return;
             }
             if (item.releaseGroup) release=item;
+            if (item.imageGroup) images=item;
             mask |= UINT64_C(1)<<i;
         }
         i++;
     }
-    if (release && !confirming) { [self confirm:release]; return; }
+    if ((release || images) && !confirming) { [self confirmReleases:release images:images]; return; }
     if (!mask) return;
 #ifdef DEBUG
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--preview"]) return;
@@ -743,7 +764,7 @@ static bool progress(size_t index) {
         uint64_t bytes = scan_clean(result,includeDownloads,mask,progress,&skipped);
         NSString *detail = skipped ?
             [NSString stringWithFormat:@"Пропущено объектов: %llu.\nОни изменились, недоступны или заняты.",skipped] :
-            (includeDownloads ? @"При сборке может понадобиться повторная загрузка пакетов." : @"Пакеты сохранены. Первая сборка может занять больше времени.");
+            (includeDownloads ? @"При сборке может понадобиться повторная загрузка пакетов." : @"Docker может заново загрузить образы и пакеты. Первая сборка может занять больше времени.");
         dispatch_async(dispatch_get_main_queue(), ^{
             [self done:[@"Удалено " stringByAppendingString:sizeText(bytes)] detail:detail];
         });
