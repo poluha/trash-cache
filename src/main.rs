@@ -503,6 +503,7 @@ type Row = extern "C" fn(
     u64,
     bool,
     bool,
+    bool,
 );
 
 #[unsafe(no_mangle)]
@@ -548,6 +549,7 @@ unsafe extern "C" fn scan_list(scan: *const Scan, aggressive: bool, row: Row) ->
             g.bytes,
             g.releases,
             images,
+            g.docker.is_some(),
         );
     }
     scan.warnings

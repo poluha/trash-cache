@@ -19,7 +19,7 @@ struct Row {
     bytes: u64,
 }
 
-fn docker_size(s: &str) -> Option<u64> {
+pub(crate) fn docker_size(s: &str) -> Option<u64> {
     let i = s.find(|c: char| c.is_ascii_alphabetic())?;
     let unit = match &s[i..] {
         "B" => 1.,

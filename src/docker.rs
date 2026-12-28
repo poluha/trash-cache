@@ -2,14 +2,14 @@
 mod images;
 use super::{Group, Mode, Report};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 pub(crate) const CLI: &str = "/Applications/Docker.app/Contents/Resources/bin/docker";
-const FORMAT: &str = "{{.ID}}|{{.Type}}|{{.Reclaimable}}|{{.Shared}}|{{.Size}}|{{.UsageCount}}";
+const FORMAT: &str = r#"{{.ID}}|{{.Type}}|{{.Reclaimable}}|{{.Shared}}|{{.Size}}|{{.UsageCount}}|{{join .Parents ","}}"#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
@@ -17,41 +17,95 @@ pub(super) struct Entry {
     kind: String,
     bytes: u64,
     uses: u64,
+    parents: Vec<String>,
+    eligible: bool,
 }
 
-fn parse(line: &str) -> Option<Entry> {
-    let parts: Vec<_> = line.split('|').collect();
-    let [id, kind, "true", "false", size, uses] = parts.as_slice() else {
-        return None;
-    };
-    if !matches!(*kind, "source.local" | "regular" | "exec.cachemount")
-        || !(12..=64).contains(&id.len())
-        || !id
+fn valid_id(id: &str) -> bool {
+    (12..=64).contains(&id.len())
+        && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
+}
+
+// Keep ineligible and zero-byte records in the graph. They can still pin
+// parents, and changing to shared/in-use is not evidence of deletion.
+fn parse(line: &str) -> Option<Entry> {
+    let parts: Vec<_> = line.split('|').collect();
+    let [id, kind, reclaimable, shared, size, uses, parents] = parts.as_slice() else {
         return None;
-    }
-    let split = size.find(|c: char| c.is_ascii_alphabetic())?;
-    let (value, unit) = size.split_at(split);
-    let factor = match unit {
-        "B" => 1.,
-        "kB" | "KB" => 1e3,
-        "MB" => 1e6,
-        "GB" => 1e9,
-        "TB" => 1e12,
-        _ => return None,
     };
-    let bytes = (value.parse::<f64>().ok()? * factor).round() as u64;
-    if bytes == 0 {
+    if !valid_id(id) {
         return None;
     }
+    let parents = parents
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect::<Vec<_>>();
+    if parents.iter().any(|id| !valid_id(id)) {
+        return None;
+    }
+    let eligible = matches!(*kind, "source.local" | "regular" | "exec.cachemount")
+        && reclaimable.parse::<bool>().ok()?
+        && !shared.parse::<bool>().ok()?;
     Some(Entry {
         id: id.to_string(),
         kind: kind.to_string(),
-        bytes,
+        bytes: crate::usage::docker_size(size)?,
         uses: uses.parse().ok()?,
+        parents,
+        eligible,
     })
+}
+
+// Release children before their parents, even across filter batches. A
+// reference from a retained or unknown record blocks its entire ancestry.
+fn ordered(entries: Vec<Entry>) -> Vec<Entry> {
+    let mut children = HashMap::<String, usize>::new();
+    for entry in &entries {
+        for parent in &entry.parents {
+            *children.entry(parent.clone()).or_default() += 1;
+        }
+    }
+    let mut pending: HashMap<_, _> = entries
+        .into_iter()
+        .filter(|e| e.eligible)
+        .map(|e| (e.id.clone(), e))
+        .collect();
+    let mut ready: VecDeque<_> = pending
+        .keys()
+        .filter(|id| !children.contains_key(*id))
+        .cloned()
+        .collect();
+    let mut result = Vec::new();
+    while let Some(id) = ready.pop_front() {
+        let Some(record) = pending.remove(&id) else {
+            continue;
+        };
+        for parent in &record.parents {
+            let count = children.get_mut(parent).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                ready.push_back(parent.clone());
+            }
+        }
+        result.push(record);
+    }
+    result
+}
+
+fn reclaimed(stdout: &[u8]) -> Option<u64> {
+    std::str::from_utf8(stdout)
+        .ok()?
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let size = line
+                .strip_prefix("Total:")
+                .or_else(|| line.strip_prefix("Total reclaimed space:"))?;
+            crate::usage::docker_size(size.trim())
+        })
 }
 
 pub enum Batch {
@@ -92,12 +146,14 @@ fn read(home: &Path, filters: &[String]) -> Option<HashMap<String, Entry>> {
         return None;
     }
     let text = std::str::from_utf8(&output.stdout).ok()?;
-    Some(
-        text.lines()
-            .filter_map(parse)
-            .map(|r| (r.id.clone(), r))
-            .collect(),
-    )
+    let mut entries = HashMap::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let record = parse(line)?;
+        if entries.insert(record.id.clone(), record).is_some() {
+            return None;
+        }
+    }
+    Some(entries)
 }
 
 pub fn scan(home: &Path, groups: &mut Vec<Group>) -> bool {
@@ -120,8 +176,9 @@ pub fn scan(home: &Path, groups: &mut Vec<Group>) -> bool {
 }
 
 fn add_groups(home: &Path, groups: &mut Vec<Group>, entries: Vec<Entry>) {
-    let (local, extra): (Vec<_>, Vec<_>) =
-        entries.into_iter().partition(|e| e.kind == "source.local");
+    let (local, extra): (Vec<_>, Vec<_>) = ordered(entries)
+        .into_iter()
+        .partition(|e| e.kind == "source.local");
     for (minimum_mode, title, detail, records) in [
         (
             Mode::Safe,
@@ -132,11 +189,11 @@ fn add_groups(home: &Path, groups: &mut Vec<Group>, entries: Vec<Entry>) {
         (
             Mode::Safe,
             "Docker · кэш сборок",
-            "Слои и кэш команд · возможны загрузки",
+            "Оценка Docker · возможны загрузки",
             extra,
         ),
     ] {
-        if records.is_empty() {
+        if records.iter().all(|r| r.bytes == 0) {
             continue;
         }
         groups.push(Group {
@@ -180,53 +237,180 @@ impl Batch {
             Batch::Images(images) => return images.clean(report),
             Batch::Cache { home, records } => (home, records),
         };
-        for kind in ["source.local", "regular", "exec.cachemount"] {
-            let matching: Vec<_> = records.iter().filter(|r| r.kind == kind).collect();
-            for batch in matching.chunks(64) {
-                let Some(now) = read(home, &filters(kind, batch)) else {
-                    report.skipped += batch.len() as u64;
-                    continue;
-                };
-                let selected: Vec<_> = batch
-                    .iter()
-                    .copied()
-                    .filter(|r| now.get(&r.id) == Some(*r))
-                    .collect();
-                report.skipped += (batch.len() - selected.len()) as u64;
-                if selected.is_empty() {
-                    continue;
-                }
-                let args = filters(kind, &selected);
-                // Verify that this version of Buildx honors the filters. Never
-                // fall back to an unfiltered prune on an unsupported builder.
-                if now.len() != selected.len() {
-                    report.skipped += selected.len() as u64;
-                    continue;
-                }
-                let pruned = command(home, "prune").arg("--force").args(&args).output();
-                if !pruned.is_ok_and(|out| out.status.success()) {
-                    report.skipped += selected.len() as u64;
-                    continue;
-                }
-                let Some(left) = read(home, &args) else {
-                    report.skipped += selected.len() as u64;
-                    continue;
-                };
-                for r in selected {
-                    if left.contains_key(&r.id) {
-                        report.skipped += 1;
-                    } else {
-                        report.bytes += r.bytes;
+        let mut pending: Vec<&Entry> = records.iter().collect();
+        // Keep the original allowlist throughout. A new pass is useful only
+        // after confirmed progress, e.g. when a child of another type went away.
+        for _ in 0..8 {
+            let mut retry = Vec::new();
+            let mut progress = false;
+            for kind in ["regular", "exec.cachemount", "source.local"] {
+                let matching: Vec<_> = pending.iter().copied().filter(|r| r.kind == kind).collect();
+                for batch in matching.chunks(128) {
+                    let Some(now) = read(home, &filters(kind, batch)) else {
+                        report.skipped += batch.len() as u64;
+                        continue;
+                    };
+                    let selected: Vec<_> = batch
+                        .iter()
+                        .copied()
+                        .filter(|r| now.get(&r.id) == Some(*r))
+                        .collect();
+                    // Fail closed if Buildx returned IDs outside the requested
+                    // filter. Skip changed entries without losing the whole batch.
+                    if selected.is_empty()
+                        || now.keys().any(|id| !batch.iter().any(|r| &r.id == id))
+                    {
+                        report.skipped += batch.len() as u64;
+                        continue;
                     }
+                    report.skipped += (batch.len() - selected.len()) as u64;
+                    let args = filters(kind, &selected);
+                    let result = command(home, "prune").arg("--force").args(&args).output();
+                    let Some(total) = result
+                        .ok()
+                        .filter(|out| out.status.success())
+                        .and_then(|out| reclaimed(&out.stdout))
+                    else {
+                        report.skipped += selected.len() as u64;
+                        continue;
+                    };
+                    // A filtered listing can hide changed records. Verify against
+                    // the full inventory and cap credit at Buildx's own total.
+                    let Some(left) = read(home, &[]) else {
+                        report.skipped += selected.len() as u64;
+                        continue;
+                    };
+                    let mut gone = 0;
+                    for record in selected {
+                        match left.get(&record.id) {
+                            None => {
+                                gone += record.bytes;
+                                progress = true;
+                            }
+                            Some(entry) if entry == record => retry.push(record),
+                            Some(_) => report.skipped += 1,
+                        }
+                    }
+                    report.bytes += gone.min(total);
                 }
             }
+            pending = retry;
+            if pending.is_empty() || !progress {
+                break;
+            }
         }
+        report.skipped += pending.len() as u64;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(line: &str) -> Option<Entry> {
+        super::parse(&format!("{line}|")).filter(|e| e.eligible)
+    }
+
+    #[test]
+    fn orders_across_batches_including_zero_byte_children_and_excludes_pinned_ancestors() {
+        let mut chain = Vec::new();
+        for n in 0..150 {
+            let parent = if n == 0 {
+                String::new()
+            } else {
+                format!("{:012}", n - 1)
+            };
+            let size = if n == 149 { "0B" } else { "1MB" };
+            chain.push(
+                super::parse(&format!("{n:012}|regular|true|false|{size}|1|{parent}")).unwrap(),
+            );
+        }
+        let sorted = ordered(chain.clone());
+        assert_eq!(sorted.len(), 150);
+        assert!(sorted.iter().eq(chain.iter().rev()));
+        for state in ["true|true", "false|false"] {
+            let mut pinned = chain.clone();
+            pinned.push(
+                super::parse(&format!("shared123456|regular|{state}|1GB|1|000000000148")).unwrap(),
+            );
+            assert_eq!(ordered(pinned), vec![chain[149].clone()]);
+        }
+    }
+
+    #[test]
+    fn verifies_partial_prunes_and_retries_only_unchanged_remaining_ids() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let home = std::env::temp_dir().join(format!("trash-cache-partial-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let executable = home.join("mock-docker");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+cd "$HOME"
+mode=$(cat scenario)
+case "$2" in
+  du)
+    if [ ! -e first ]; then
+        echo 'parent123456|regular|true|false|6.5GB|1|'
+        echo 'child1234567|regular|true|false|800MB|1|parent123456'
+    elif [ "$mode" = shared ]; then
+        echo 'parent123456|regular|true|true|6.5GB|1|'
+    elif [ "$mode" = stalled ] || { [ "$mode" = retry ] && [ ! -e second ]; }; then
+        echo 'parent123456|regular|true|false|6.5GB|1|'
+    fi ;;
+  prune)
+    echo "$*" >> calls
+    if [ ! -e first ]; then
+        touch first
+        printf 'Total:\t800MB\n'
+    elif [ "$mode" = retry ]; then
+        touch second
+        echo 'Total reclaimed space: 6.5GB'
+    else
+        echo 'Total: 0B'
+    fi ;;
+  *) exit 12 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        for (scenario, bytes, skipped, attempts) in [
+            ("stalled", 800_000_000, 1, 2),
+            ("shared", 800_000_000, 1, 1),
+            ("capped", 800_000_000, 0, 1),
+            ("retry", 7_300_000_000, 0, 2),
+        ] {
+            fs::write(home.join("scenario"), scenario).unwrap();
+            let batch = Batch::Cache {
+                home: home.clone(),
+                records: ordered(read(&home, &[]).unwrap().into_values().collect()),
+            };
+            let mut report = Report::default();
+            batch.clean(&mut report);
+            assert_eq!(
+                (report.bytes, report.skipped),
+                (bytes, skipped),
+                "{scenario}"
+            );
+            let calls = fs::read_to_string(home.join("calls")).unwrap();
+            assert_eq!(calls.lines().count(), attempts);
+            if attempts == 2 {
+                assert!(
+                    calls
+                        .lines()
+                        .last()
+                        .unwrap()
+                        .ends_with("id~=^(parent123456)$")
+                );
+            }
+            fs::remove_file(home.join("calls")).unwrap();
+            fs::remove_file(home.join("first")).unwrap();
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn only_prunes_confirmed_unchanged_local_ids() {
         use std::{fs, os::unix::fs::PermissionsExt};
@@ -241,9 +425,9 @@ set -eu
 [ "$1 $3 $4 $5 $6" = "buildx --builder default --timeout 4s" ] || exit 11
 case "$2" in
   du)
-    if [ ! -e "$HOME/pruned" ]; then cat "$HOME/records"; fi ;;
+    if [ ! -e "$HOME/pruned" ]; then sed 's/$/|/' "$HOME/records"; fi ;;
   prune)
-    echo "$*" >> "$HOME/pruned" ;;
+    echo "$*" >> "$HOME/pruned"; echo "Total: 1GB" ;;
   *) exit 12 ;;
 esac
 "#,

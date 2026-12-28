@@ -1,7 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
-typedef void (*RowFn)(const char *,const char *,const char *,const char *,const char *,uint64_t,bool,bool);
+typedef void (*RowFn)(const char *,const char *,const char *,const char *,const char *,uint64_t,bool,bool,bool);
 extern void *scan_new(void);
 extern NSView *memory_pane(NSRect frame);
 extern void refresh_memory(NSView *pane);
@@ -21,6 +21,17 @@ static NSString *sizeText(uint64_t bytes) {
                                  stringByReplacingOccurrencesOfString:@"." withString:@","];
     if (mb < 1 && bytes) return @"< 1 МБ";
     return [NSString stringWithFormat:@"%.0f МБ",mb];
+}
+static NSNumber *freeDiskBytes(void) {
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfFileSystemForPath:NSHomeDirectory() error:nil];
+    return attrs[NSFileSystemFreeSize];
+}
+static NSString *diskChange(NSNumber *before, NSNumber *after) {
+    if (!before || !after) return @"Замер места недоступен";
+    uint64_t a = before.unsignedLongLongValue, b = after.unsignedLongLongValue;
+    if (a == b) return @"Свободное место без изменений";
+    return [NSString stringWithFormat:@"Свободное место на Mac  %@%@",
+        b > a ? @"+" : @"−",sizeText(b > a ? b-a : a-b)];
 }
 static NSImage *symbol(NSString *name, CGFloat size) {
     NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
@@ -58,7 +69,7 @@ static NSImageView *icon(NSView *view, NSRect bounds, NSString *name, CGFloat si
 @interface Item : NSObject
 @property(copy) NSString *title, *detail, *symbol, *guard, *paths;
 @property uint64_t bytes;
-@property BOOL releaseGroup, imageGroup;
+@property BOOL releaseGroup, imageGroup, dockerGroup;
 @property(strong) NSButton *check;
 @end
 @implementation Item
@@ -118,7 +129,7 @@ static void usageProgress(size_t request,const char *name,size_t step,size_t cou
     });
 }
 static void appendRow(const char *title,const char *detail,const char *image,const char *guard,
-                      const char *paths,uint64_t bytes,bool releases,bool images) {
+                      const char *paths,uint64_t bytes,bool releases,bool images,bool docker) {
     Item *item = [Item new];
     item.title = @(title);
     item.detail = @(detail);
@@ -128,6 +139,7 @@ static void appendRow(const char *title,const char *detail,const char *image,con
     item.bytes = bytes;
     item.releaseGroup = releases;
     item.imageGroup = images;
+    item.dockerGroup = docker;
     [controller append:item];
 }
 static bool progress(size_t index) {
@@ -194,7 +206,7 @@ static bool progress(size_t index) {
     [view addSubview:modes];
     explanation = label(view,NSMakeRect(12,85,W-24,18),@"",12,NSFontWeightRegular);
     explanation.alignment = NSTextAlignmentCenter;
-    caption = label(view,NSMakeRect(20,110,170,18),@"Выбрано",12,NSFontWeightMedium);
+    caption = label(view,NSMakeRect(20,110,170,18),@"Выбрано · оценка",12,NSFontWeightMedium);
     caption.textColor = NSColor.secondaryLabelColor;
     total = label(view,NSMakeRect(18,126,200,40),@"—",31,NSFontWeightSemibold);
     freeSpace = label(view,NSMakeRect(200,141,184,20),@"",12,NSFontWeightRegular);
@@ -259,8 +271,8 @@ static bool progress(size_t index) {
     spinner.displayedWhenStopped = NO;
     [view addSubview:spinner];
     message = label(view,NSMakeRect(14,mid-16,W-28,28),@"",19,NSFontWeightSemibold);
-    submessage = label(view,NSMakeRect(12,mid+16,W-24,52),@"",13,NSFontWeightRegular);
-    submessage.maximumNumberOfLines = 3;
+    submessage = label(view,NSMakeRect(12,mid+16,W-24,110),@"",13,NSFontWeightRegular);
+    submessage.maximumNumberOfLines = 6;
     submessage.lineBreakMode = NSLineBreakByWordWrapping;
     submessage.textColor = NSColor.secondaryLabelColor;
     message.alignment = submessage.alignment = NSTextAlignmentCenter;
@@ -458,8 +470,8 @@ static bool progress(size_t index) {
     refresh.enabled = !busy;
     quit.enabled = !busy;
     if (busy) [spinner startAnimation:nil]; else [spinner stopAnimation:nil];
-    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfFileSystemForPath:NSHomeDirectory() error:nil];
-    freeSpace.stringValue = attrs ? [@"Свободно " stringByAppendingString:sizeText([attrs[NSFileSystemFreeSize] unsignedLongLongValue])] : @"";
+    NSNumber *available = freeDiskBytes();
+    freeSpace.stringValue = available ? [@"Свободно " stringByAppendingString:sizeText(available.unsignedLongLongValue)] : @"";
 }
 - (void)rescan:(id)sender {
     if (busy) return;
@@ -661,7 +673,14 @@ static bool progress(size_t index) {
             self->modes.selectedSegment = 2;
             [self changeMode:self->modes];
             NSCAssert(self->primary.hidden && self->list.hidden && !self->modes.hidden && !self->usageList.hidden,@"read-only third segment");
-        } else [NSApp terminate:nil];
+        } else {
+            [self showResult:800000000 selected:7300000000 skipped:109 docker:YES before:@10000000000 after:@10800000000];
+            NSCAssert([self->message.stringValue containsString:@"+800 МБ"],@"disk delta");
+            NSCAssert([diskChange(@10800000000,@10000000000) containsString:@"−800 МБ"],@"negative delta");
+            NSCAssert([diskChange(nil,@0) containsString:@"недоступен"],@"missing measurement");
+            [self preview:@"result"];
+            [NSApp terminate:nil];
+        }
     });
 }
 - (void)preview:(NSString *)name {
@@ -731,7 +750,8 @@ static bool progress(size_t index) {
 - (void)action:(id)sender {
     if (view.hidden || showingUsage || busy || (!finished && !snapshot)) return;
     if (finished) { [self rescan:nil]; return; }
-    uint64_t mask=0;
+    uint64_t mask=0, selectedBytes=0;
+    BOOL docker=NO;
     Item *release=nil, *images=nil;
     NSUInteger i=0;
     for (Item *item in items) {
@@ -743,6 +763,8 @@ static bool progress(size_t index) {
             }
             if (item.releaseGroup) release=item;
             if (item.imageGroup) images=item;
+            selectedBytes += item.bytes;
+            docker |= item.dockerGroup;
             mask |= UINT64_C(1)<<i;
         }
         i++;
@@ -761,14 +783,23 @@ static bool progress(size_t index) {
     bool includeDownloads=aggressive;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         uint64_t skipped = 0;
+        NSNumber *before = freeDiskBytes();
         uint64_t bytes = scan_clean(result,includeDownloads,mask,progress,&skipped);
-        NSString *detail = skipped ?
-            [NSString stringWithFormat:@"Пропущено объектов: %llu.\nОни изменились, недоступны или заняты.",skipped] :
-            (includeDownloads ? @"При сборке может понадобиться повторная загрузка пакетов." : @"Docker может заново загрузить образы и пакеты. Первая сборка может занять больше времени.");
+        if (docker) [NSThread sleepForTimeInterval:2];
+        NSNumber *after = freeDiskBytes();
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self done:[@"Удалено " stringByAppendingString:sizeText(bytes)] detail:detail];
+            [self showResult:bytes selected:selectedBytes skipped:skipped docker:docker before:before after:after];
         });
     });
+}
+- (void)showResult:(uint64_t)bytes selected:(uint64_t)selected skipped:(uint64_t)skipped
+            docker:(BOOL)docker before:(NSNumber *)before after:(NSNumber *)after {
+    NSMutableString *detail = [NSMutableString stringWithFormat:@"Выбрано ≈ %@ · Удалено ≈ %@",
+        sizeText(selected),sizeText(bytes)];
+    if (skipped) [detail appendFormat:@"\nПропущено или не подтверждено объектов — %llu",skipped];
+    if (docker) [detail appendString:@"\nDocker может вернуть место с задержкой."];
+    if (before && after) [detail appendString:@"\nЗамер учитывает работу других приложений."];
+    [self done:diskChange(before,after) detail:detail];
 }
 - (void)done:(NSString *)title detail:(NSString *)detail {
     busy=confirming=NO;
