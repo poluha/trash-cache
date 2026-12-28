@@ -10,7 +10,8 @@ extern bool docker_unavailable(const void *);
 extern uint64_t scan_clean(const void *, bool, uint64_t, bool (*)(size_t), uint64_t *);
 extern void scan_free(void *);
 typedef void (*UsageFn)(void *,const char *,const char *,const char *,uint64_t);
-extern bool usage_list(size_t,void *,UsageFn);
+typedef void (*UsageProgressFn)(size_t,const char *,size_t,size_t);
+extern bool usage_list(size_t,void *,UsageFn,UsageProgressFn);
 extern void usage_cancel(size_t);
 
 static const CGFloat W = 404, RowH = 52;
@@ -84,7 +85,8 @@ static void appendUsage(void *context,const char *title,const char *note,const c
     NSSegmentedControl *tabs;
     NSMutableArray<Item *> *items;
     NSScrollView *list, *usageList;
-    NSTextField *usageTitle, *usageHint;
+    NSTextField *usageTitle, *usageHint, *usageStage, *usageCount;
+    NSProgressIndicator *usageSpinner;
     BOOL showingUsage, measuring, usageReady;
     NSUInteger generation;
     NSSet<NSString *> *unchecked;
@@ -104,9 +106,16 @@ static void appendUsage(void *context,const char *title,const char *note,const c
 }
 - (BOOL)progress:(NSUInteger)index;
 - (void)append:(Item *)item;
+- (void)usageProgress:(NSUInteger)request title:(NSString *)title step:(NSUInteger)step total:(NSUInteger)count;
 @end
 
 static Controller *controller;
+static void usageProgress(size_t request,const char *name,size_t step,size_t count) {
+    NSString *title = @(name);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [controller usageProgress:request title:title step:step total:count];
+    });
+}
 static void appendRow(const char *title,const char *detail,const char *image,const char *guard,
                       const char *paths,uint64_t bytes,bool releases) {
     Item *item = [Item new];
@@ -192,6 +201,16 @@ static bool progress(size_t index) {
     usageTitle = label(view,NSMakeRect(12,85,W-24,18),@"Занято на диске · только просмотр",12,NSFontWeightRegular);
     usageTitle.alignment = NSTextAlignmentCenter;
     usageTitle.textColor = NSColor.secondaryLabelColor;
+    usageSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(19,86,16,16)];
+    usageSpinner.style = NSProgressIndicatorStyleSpinning;
+    usageSpinner.controlSize = NSControlSizeSmall;
+    usageSpinner.displayedWhenStopped = NO;
+    [usageSpinner setAccessibilityLabel:@"Сканирование диска"];
+    [view addSubview:usageSpinner];
+    usageStage = label(view,NSMakeRect(41,85,W-145,19),@"",12,NSFontWeightMedium);
+    usageCount = label(view,NSMakeRect(W-102,85,84,19),@"",12,NSFontWeightMedium);
+    usageCount.alignment = NSTextAlignmentRight;
+    usageCount.textColor = NSColor.secondaryLabelColor;
     usageList = [[NSScrollView alloc] initWithFrame:NSMakeRect(14,113,W-28,listH+115)];
     usageList.hasVerticalScroller = YES;
     usageList.scrollerStyle = NSScrollerStyleOverlay;
@@ -258,16 +277,38 @@ static bool progress(size_t index) {
     if (!popover.shown) [self toggle:nil];
     return YES;
 }
+- (void)updateUsageStatus {
+    BOOL active = measuring && !usageList.hidden && !view.hidden;
+    usageTitle.hidden = usageList.hidden || measuring;
+    usageStage.hidden = usageCount.hidden = !active;
+    if (active) [usageSpinner startAnimation:nil];
+    else [usageSpinner stopAnimation:nil];
+}
+- (void)usageProgress:(NSUInteger)request title:(NSString *)title step:(NSUInteger)step total:(NSUInteger)count {
+    if (request != generation || !measuring) return;
+    usageStage.stringValue = [@"Сканирование · " stringByAppendingString:title];
+    usageCount.stringValue = [NSString stringWithFormat:@"Этап %lu из %lu",step,count];
+#ifdef DEBUG
+    if (step == count && [NSProcessInfo.processInfo.arguments containsObject:@"--usage-preview"]) {
+        NSCAssert(!usageStage.hidden && !usageCount.hidden && usageTitle.hidden,@"progress stays visible through last stage");
+        [self preview:@"scanning"];
+    }
+#endif
+}
 - (void)clearUsage {
     usage_cancel(++generation);
     measuring = usageReady = NO;
+    [self updateUsageStatus];
     usageList.documentView = nil;
 }
 - (void)measureUsage {
     if (measuring || usageReady) return;
     measuring = YES;
+    usageStage.stringValue = @"Сканирование…";
+    usageCount.stringValue = @"";
+    [self updateUsageStatus];
     NSUInteger request = generation;
-    usageHint.stringValue = @"Подсчитываю объёмы папок и Docker… Можно сменить режим.";
+    usageHint.stringValue = @"Результаты появляются по мере проверки.\nМожно сменить режим.";
     Panel *placeholder = [[Panel alloc] initWithFrame:usageList.contentView.bounds];
     NSTextField *loading = label(placeholder,NSMakeRect(0,NSMidY(placeholder.bounds)-12,placeholder.bounds.size.width,24),@"Проверяю диск…",15,NSFontWeightMedium);
     loading.alignment = NSTextAlignmentCenter;
@@ -284,11 +325,12 @@ static bool progress(size_t index) {
                 [self showUsage:rows partial:NO];
             });
         };
-        BOOL partial = usage_list(request,(__bridge void *)append,appendUsage);
+        BOOL partial = usage_list(request,(__bridge void *)append,appendUsage,usageProgress);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (request != self->generation) return;
             self->measuring = NO;
             self->usageReady = YES;
+            [self updateUsageStatus];
             [self showUsage:rows partial:partial];
         });
     });
@@ -320,6 +362,7 @@ static bool progress(size_t index) {
             partial ? @"Часть данных недоступна." : @"Наведите на папку, чтобы увидеть путь."];
 #ifdef DEBUG
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--usage-preview"]) {
+        NSCAssert(usageStage.hidden && usageCount.hidden && !usageTitle.hidden,@"scan finished");
         [self preview:@"usage"];
         modes.selectedSegment = 0;
         [self changeMode:modes];
@@ -340,6 +383,7 @@ static bool progress(size_t index) {
 - (void)changeTab:(id)sender {
     BOOL ram = tabs.selectedSegment == 1;
     view.hidden = ram;
+    [self updateUsageStatus];
     refresh.enabled = !busy;
     if (ram) {
         if (!memory) memory = memory_pane(NSMakeRect(0,49,W,root.bounds.size.height-49));
@@ -380,7 +424,8 @@ static bool progress(size_t index) {
     explanation.hidden = caption.hidden = total.hidden = section.hidden = all.hidden =
         list.hidden = hint.hidden = !showList || showingUsage;
     message.hidden = submessage.hidden = showList;
-    usageTitle.hidden = usageList.hidden = usageHint.hidden = !showList || !showingUsage;
+    usageList.hidden = usageHint.hidden = !showList || !showingUsage;
+    [self updateUsageStatus];
     primary.hidden = busy || (showList && showingUsage);
     freeSpace.hidden = showList && showingUsage;
     refresh.enabled = !busy;

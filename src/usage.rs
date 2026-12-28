@@ -129,10 +129,15 @@ fn docker(home: &Path, request: usize, rows: &mut Vec<Row>) -> Option<()> {
     (rows.len() > before).then_some(())
 }
 
-fn read(home: &Path, request: usize, mut emit: impl FnMut(&Row)) -> bool {
+fn read(
+    home: &Path,
+    request: usize,
+    mut emit: impl FnMut(&Row),
+    mut progress: impl FnMut(&str, usize, usize),
+) -> bool {
     let mut rows = Vec::new();
     let mut incomplete = false;
-    for (name, title, note) in [
+    let folders = [
         (
             "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
             "Cursor · база данных",
@@ -165,11 +170,17 @@ fn read(home: &Path, request: usize, mut emit: impl FnMut(&Row)) -> bool {
         ),
         (".gradle", "Gradle", "Пакеты, инструменты и сборки"),
         ("workspace", "Проекты", "Все папки в ~/workspace"),
-    ] {
+    ];
+    let include_docker = Path::new(crate::docker::CLI).is_file();
+    let total = folders.len() + usize::from(include_docker);
+    let mut stage = 0;
+    for (name, title, note) in folders {
         if request != GENERATION.load(Ordering::Relaxed) {
             return true;
         }
-        if name == "workspace" && Path::new(crate::docker::CLI).is_file() {
+        if name == "workspace" && include_docker {
+            stage += 1;
+            progress("Docker", stage, total);
             if docker(home, request, &mut rows).is_none() {
                 incomplete = true;
             }
@@ -177,6 +188,8 @@ fn read(home: &Path, request: usize, mut emit: impl FnMut(&Row)) -> bool {
                 emit(&row);
             }
         }
+        stage += 1;
+        progress(title, stage, total);
         let path = home.join(name);
         let meta = match path.symlink_metadata() {
             Ok(meta) => meta,
@@ -238,7 +251,7 @@ fn read(home: &Path, request: usize, mut emit: impl FnMut(&Row)) -> bool {
 
 pub fn print(home: &Path) {
     let mut rows = Vec::new();
-    let incomplete = read(home, 0, |r| rows.push(r.clone()));
+    let incomplete = read(home, 0, |r| rows.push(r.clone()), |_, _, _| {});
     rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     for r in rows {
         println!("{:8.2} GB  {}  {}", r.bytes as f64 / 1e9, r.title, r.note);
@@ -248,24 +261,58 @@ pub fn print(home: &Path) {
     }
 }
 
+type Progress = extern "C" fn(usize, *const c_char, usize, usize);
 type Callback = extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, u64);
 
 #[unsafe(no_mangle)]
-extern "C" fn usage_list(request: usize, context: *mut c_void, callback: Callback) -> bool {
-    read(&crate::home(), request, |r| {
-        let [title, note, path] = [r.title, &r.note, &r.path].map(|s| CString::new(s).unwrap());
-        callback(
-            context,
-            title.as_ptr(),
-            note.as_ptr(),
-            path.as_ptr(),
-            r.bytes,
-        );
-    })
+extern "C" fn usage_list(
+    request: usize,
+    context: *mut c_void,
+    callback: Callback,
+    progress: Progress,
+) -> bool {
+    read(
+        &crate::home(),
+        request,
+        |r| {
+            let [title, note, path] = [r.title, &r.note, &r.path].map(|s| CString::new(s).unwrap());
+            callback(
+                context,
+                title.as_ptr(),
+                note.as_ptr(),
+                path.as_ptr(),
+                r.bytes,
+            );
+        },
+        |title, step, total| {
+            let name = CString::new(title).unwrap();
+            progress(request, name.as_ptr(), step, total);
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn progress_includes_missing_folders_and_finishes_at_total() {
+        let mut steps = Vec::new();
+        let missing =
+            std::env::temp_dir().join(format!("absent-trash-cache-home-{}", std::process::id()));
+        assert!(!missing.exists());
+        super::read(
+            &missing,
+            0,
+            |_| panic!("missing home produced a usage row"),
+            |title, i, n| steps.push((title.to_owned(), i, n)),
+        );
+        let total = steps.len();
+        assert_eq!(steps.last().unwrap().0, "Проекты");
+        for (index, (name, i, n)) in steps.iter().enumerate() {
+            assert!(!name.is_empty());
+            assert_eq!((*i, *n), (index + 1, total));
+        }
+    }
+
     #[test]
     fn distinguishes_docker_size_from_reclaimable() {
         let mut rows = vec![];
