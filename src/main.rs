@@ -400,7 +400,7 @@ impl Scan {
         if bytes > 0 {
             scan.groups.push(Group {
                 title: option_env!("CACHE_RELEASE_TITLE").unwrap_or("Старые релизы"),
-                detail: "Останутся по 2 последних каждого типа",
+                detail: "По 2 релиза на продукт и формат",
                 symbol: "archivebox.fill",
                 guard: "",
                 minimum_mode: Mode::Safe,

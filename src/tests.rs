@@ -119,6 +119,54 @@ fn preserves_two_versions_per_format_store_packages_and_unrecognized_files() {
 }
 
 #[test]
+fn intel_dmg_is_retained_independently_of_arm_universal_and_windows() {
+    let home = Sandbox::new();
+    let old = "20260101-123456";
+    for suffix in ["-x64.dmg", "-arm64.dmg", "-x64.exe", ".apk", ".apk.idsig"] {
+        home.release(old, 100000001, suffix);
+    }
+    home.file(&format!("demo/releases/{old}/downloads.json"));
+    let protected = home.release("100000002", 100000002, "-universal.dmg");
+    home.release("100000002", 100000002, "-x64.dmg");
+    let recent = home.release("100000003", 100000003, "-x64.dmg");
+    let newest = home.release("20260102-123456", 100000004, "-x64.dmg");
+    for id in [100000005, 100000006] {
+        for suffix in ["-arm64.dmg", "-x64.exe", ".apk"] {
+            home.release(&id.to_string(), id, suffix);
+        }
+    }
+    let scan = Scan::run(&home.0);
+    let group = scan.groups_for(Mode::Safe).find(|g| g.releases).unwrap();
+    assert_eq!(group.roots.len(), 1);
+    assert!(group.roots[0].path.ends_with(old));
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| true).skipped, 0);
+    assert!(!home.0.join("demo/releases").join(old).exists());
+    assert!(protected.exists() && recent.exists() && newest.exists());
+}
+
+#[test]
+fn intel_dmg_keeps_two_per_product_and_skips_mixed_or_unknown_names() {
+    let home = Sandbox::new();
+    let legacy = [100000001, 100000002, 100000003].map(|id| {
+        home.file(&format!(
+            "demo/releases/{id}/Legacy-Demo-2026.1.1-{id}-x64.dmg"
+        ))
+    });
+    let mixed = home.release("100000004", 100000004, "-x64.dmg");
+    home.file("demo/releases/100000004/Legacy-Demo-2026.1.1-100000004-arm64.dmg");
+    let other = home.file("demo/releases/100000005/Other-2026.1.1-100000005-x64.dmg");
+    let demo =
+        [100000006, 100000007, 100000008].map(|id| home.release(&id.to_string(), id, "-x64.dmg"));
+    let scan = Scan::run(&home.0);
+    assert_eq!(scan.groups[0].roots.len(), 2);
+    assert_eq!(scan.clean(Mode::Safe, 1, |_| true).skipped, 0);
+    for files in [legacy, demo] {
+        assert!(!files[0].exists() && files[1].exists() && files[2].exists());
+    }
+    assert!(mixed.exists() && other.exists());
+}
+
+#[test]
 fn reassesses_release_retention_and_skips_changed_releases() {
     let home = Sandbox::new();
     let files = [100000001, 100000002, 100000003, 100000004]

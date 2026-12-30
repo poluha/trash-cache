@@ -9,18 +9,24 @@ use std::{
 #[cfg(not(test))]
 pub const DIR: Option<&str> = option_env!("CACHE_RELEASE_DIR");
 #[cfg(not(test))]
-const PREFIX: Option<&str> = option_env!("CACHE_RELEASE_PREFIX");
+const PRODUCTS: Option<&str> = option_env!("CACHE_RELEASE_NAMES");
 #[cfg(test)]
 pub const DIR: Option<&str> = Some("demo/releases");
 #[cfg(test)]
-const PREFIX: Option<&str> = Some("Demo-");
-const TYPES: [&str; 4] = [".apk", "-x64.exe", "-universal.dmg", "-arm64.dmg"];
+const PRODUCTS: Option<&str> = Some("Demo\tLegacy-Demo");
+const TYPES: &[&str] = &[
+    ".apk",
+    "-x64.exe",
+    "-universal.dmg",
+    "-arm64.dmg",
+    "-x64.dmg",
+];
 
 fn digits(s: &str, n: usize) -> bool {
     s.len() == n && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn parse(root: &Root) -> Option<(u64, Vec<usize>)> {
+fn parse(root: &Root) -> Option<(&'static str, u64, Vec<usize>)> {
     let dir = root.path.file_name()?.to_str()?;
     let numeric = digits(dir, 9) || digits(dir, 10);
     if !numeric
@@ -47,10 +53,9 @@ fn parse(root: &Root) -> Option<(u64, Vec<usize>)> {
             continue;
         }
         let kind = TYPES.iter().position(|suffix| file.ends_with(suffix))?;
-        let (version, code) = file
-            .strip_prefix(PREFIX?)?
-            .strip_suffix(TYPES[kind])?
-            .split_once('-')?;
+        let (base, code) = file.strip_suffix(TYPES[kind])?.rsplit_once('-')?;
+        let (name, version) = base.rsplit_once('-')?;
+        let product = PRODUCTS?.split('\t').find(|&p| p == name)?;
         let mut date = version.split('.');
         if !digits(date.next()?, 4)
             || !(1..=12).contains(&date.next()?.parse::<u8>().ok()?)
@@ -62,17 +67,22 @@ fn parse(root: &Root) -> Option<(u64, Vec<usize>)> {
             return None;
         }
         let id = code.parse::<u64>().ok()?;
-        if build.replace(id).is_some_and(|prior| prior != id) || kinds.contains(&kind) {
+        if build
+            .replace((product, id))
+            .is_some_and(|prior| prior != (product, id))
+            || kinds.contains(&kind)
+        {
             return None;
         }
         kinds.push(kind);
     }
-    Some((build?, kinds))
+    let (product, id) = build?;
+    Some((product, id, kinds))
 }
 
 pub fn old(apps: &Path, warnings: &mut u64) -> Vec<Root> {
     let mut releases = BTreeMap::new();
-    let mut versions: [BTreeSet<u64>; 4] = Default::default();
+    let mut versions: BTreeMap<_, [BTreeSet<u64>; TYPES.len()]> = BTreeMap::new();
     for dir in tree::subdirs(apps, warnings) {
         let mut errors = 0;
         let Some(root) = Root::scan(dir, &mut errors) else {
@@ -83,20 +93,22 @@ pub fn old(apps: &Path, warnings: &mut u64) -> Vec<Root> {
             *warnings += errors;
             continue;
         }
-        let Some((id, kinds)) = parse(&root) else {
+        let Some((product, id, kinds)) = parse(&root) else {
             continue;
         };
+        let by_type = versions.entry(product).or_default();
         for k in &kinds {
-            versions[*k].insert(id);
+            by_type[*k].insert(id);
         }
-        releases.insert((id, root.path.clone()), (kinds, root));
+        releases.insert((id, root.path.clone()), (product, kinds, root));
     }
     releases
         .into_iter()
-        .filter_map(|((id, _), (kinds, root))| {
+        .filter_map(|((id, _), (product, kinds, root))| {
+            let by_type = &versions[product];
             kinds
                 .iter()
-                .all(|k| versions[*k].iter().rev().take(2).all(|n| *n > id))
+                .all(|k| by_type[*k].iter().rev().take(2).all(|n| *n > id))
                 .then_some(root)
         })
         .collect()

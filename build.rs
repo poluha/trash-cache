@@ -6,12 +6,14 @@ fn main() {
     if config.exists() {
         let text = std::fs::read_to_string(config).expect("Cannot read releases.local");
         let fields: Vec<_> = text.lines().map(str::trim).collect();
-        let [product, dir] = fields.as_slice() else {
+        let [product, dir, additional @ ..] = fields.as_slice() else {
             panic!("Expected product and relative path on separate lines")
         };
-        assert!(
-            !product.is_empty() && !product.contains('/') && !product.chars().any(char::is_control)
-        );
+        let mut products = vec![*product];
+        products.extend_from_slice(additional);
+        assert!(products.iter().all(|name| !name.is_empty()
+            && !name.contains('/')
+            && !name.chars().any(char::is_control)));
         assert!(
             !dir.is_empty()
                 && !dir.chars().any(char::is_control)
@@ -21,8 +23,16 @@ fn main() {
             "Release path must be relative to your home directory"
         );
         println!("cargo:rustc-env=CACHE_RELEASE_DIR={dir}");
-        println!("cargo:rustc-env=CACHE_RELEASE_PREFIX={product}-");
-        println!("cargo:rustc-env=CACHE_RELEASE_TITLE={product} · релизы");
+        println!(
+            "cargo:rustc-env=CACHE_RELEASE_NAMES={}",
+            products.join("\t")
+        );
+        let title = if products.len() == 1 {
+            format!("{product} · релизы")
+        } else {
+            products.join(" / ")
+        };
+        println!("cargo:rustc-env=CACHE_RELEASE_TITLE={title}");
     }
     for name in ["Menu", "Memory"] {
         let source = format!("native/{name}.m");
